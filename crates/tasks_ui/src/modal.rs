@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
 use crate::TaskContexts;
-use editor::Editor;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription, Task, WeakEntity,
     Window,
 };
-use itertools::Itertools;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
 use project::{TaskSourceKind, task_store::TaskStore};
 use task::{DebugScenario, ResolvedTask, RevealTarget, TaskContext, TaskTemplate};
@@ -269,81 +267,39 @@ impl PickerDelegate for TasksModalDelegate {
         let candidates = match &self.candidates {
             Some(candidates) => Task::ready(string_match_candidates(candidates)),
             None => {
-                if let Some(task_inventory) = self.task_store.read(cx).task_inventory().cloned() {
-                    let task_list = task_inventory.update(cx, |this, cx| {
-                        this.used_and_current_resolved_tasks(self.task_contexts.clone(), cx)
-                    });
-                    let workspace = self.workspace.clone();
-                    let lsp_task_sources = self.task_contexts.lsp_task_sources.clone();
-                    let task_position = self.task_contexts.latest_selection;
-                    cx.spawn(async move |picker, cx| {
-                        let (used, current) = task_list.await;
-                        let Ok((lsp_tasks, prefer_lsp)) = workspace.update(cx, |workspace, cx| {
-                            let lsp_tasks = editor::lsp_tasks(
-                                workspace.project().clone(),
-                                &lsp_task_sources,
-                                task_position,
-                                cx,
-                            );
-                            let prefer_lsp = workspace
-                                .active_item(cx)
-                                .and_then(|item| item.downcast::<Editor>())
-                                .map(|editor| {
-                                    editor
-                                        .read(cx)
-                                        .buffer()
-                                        .read(cx)
-                                        .language_settings(cx)
-                                        .tasks
-                                        .prefer_lsp
-                                })
-                                .unwrap_or(false);
-                            (lsp_tasks, prefer_lsp)
-                        }) else {
-                            return Vec::new();
-                        };
+                let workspace = self.workspace.clone();
+                let task_contexts = self.task_contexts.clone();
+                let task_store = self.task_store.clone();
+                cx.spawn(async move |picker, cx| {
+                    let Some(workspace) = workspace.upgrade() else {
+                        return Vec::new();
+                    };
+                    let Some((used_len, new_candidates)) =
+                        crate::spawn_task_menu::build_task_candidates(
+                            workspace,
+                            task_contexts,
+                            task_store,
+                            cx,
+                        )
+                        .await
+                    else {
+                        return Vec::new();
+                    };
+                    picker
+                        .update(cx, |picker, _| {
+                            picker.delegate.last_used_candidate_index = if used_len == 0 {
+                                None
+                            } else {
+                                Some(used_len - 1)
+                            };
 
-                        let lsp_tasks = lsp_tasks.await;
-                        picker
-                            .update(cx, |picker, _| {
-                                picker.delegate.last_used_candidate_index = if used.is_empty() {
-                                    None
-                                } else {
-                                    Some(used.len() - 1)
-                                };
-
-                                let mut new_candidates = used;
-                                let add_current_language_tasks =
-                                    !prefer_lsp || lsp_tasks.is_empty();
-                                new_candidates.extend(lsp_tasks.into_iter().flat_map(
-                                    |(kind, tasks_with_locations)| {
-                                        tasks_with_locations
-                                            .into_iter()
-                                            .sorted_by_key(|(location, task)| {
-                                                (location.is_none(), task.resolved_label.clone())
-                                            })
-                                            .map(move |(_, task)| (kind.clone(), task))
-                                    },
-                                ));
-                                // todo(debugger): We're always adding lsp tasks here even if prefer_lsp is false
-                                // We should move the filter to new_candidates instead of on current
-                                // and add a test for this
-                                new_candidates.extend(current.into_iter().filter(
-                                    |(task_kind, _)| {
-                                        add_current_language_tasks
-                                            || !matches!(task_kind, TaskSourceKind::Language { .. })
-                                    },
-                                ));
-                                let match_candidates = string_match_candidates(&new_candidates);
-                                let _ = picker.delegate.candidates.insert(new_candidates);
-                                match_candidates
-                            })
-                            .ok()
-                            .unwrap_or_default()
-                    })
-                } else {
-                    Task::ready(Vec::new())
-                }
+                            let match_candidates = string_match_candidates(&new_candidates);
+                            picker.delegate.candidates = Some(new_candidates);
+                            match_candidates
+                        })
+                        .ok()
+                        .unwrap_or_default()
+                })
             }
         };
 

@@ -34,6 +34,7 @@ pub(super) fn should_navigate_history(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum ActionButtonState {
     Disabled,
     Toggled,

@@ -3653,6 +3653,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_custom_title_overrides_osc_title(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (project, workspace) = init_test(cx).await;
+
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;osc-title\x07", cx);
+        });
+        cx.run_until_parked();
+
+        let terminal_view = cx
+            .add_window(|window, cx| {
+                TerminalView::new(
+                    terminal,
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .root(cx)
+            .unwrap();
+
+        terminal_view.update(cx, |view, cx| {
+            view.set_custom_title(Some("custom-title".to_string()), cx);
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                "custom-title",
+                "an explicit custom title must win over an OSC title"
+            );
+            view.set_custom_title(None, cx);
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                "osc-title",
+                "clearing the custom title should fall back to the OSC title"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_tab_content_uses_custom_title(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
 

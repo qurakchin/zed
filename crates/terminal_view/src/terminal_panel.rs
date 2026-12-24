@@ -11,19 +11,20 @@ use collections::HashMap;
 use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
-    Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt, WeakEntity,
-    Window, actions,
+    Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Subscription, Task,
+    TaskExt, WeakEntity, Window, actions,
 };
 use itertools::Itertools;
 use project::{Fs, Project};
 
 use settings::{Settings, TerminalDockPosition};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
+use tasks_ui::SpawnTaskMenu;
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
     ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
-    SplitButton, Toggleable, Tooltip, prelude::*,
+    SplitButton, SplitButtonStyle, Toggleable, Tooltip, prelude::*,
 };
 use util::{ResultExt, TryFutureExt, defer};
 use workspace::{
@@ -74,6 +75,44 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Hosts the panel-owned [`SpawnTaskMenu`] inside a `PopoverMenu`.
+///
+/// `PopoverMenu` registers a window subscription on the entity it shows and
+/// relies on that entity being released when the popover closes to clean the
+/// subscription up. The shared menu entity outlives every open, so a fresh
+/// host is created per open instead; its `DismissEvent` forwards the menu's
+/// dismissal, and its focus handle delegates to the menu's focus handle.
+struct SpawnTaskMenuHost {
+    menu: Entity<SpawnTaskMenu>,
+    _subscription: Subscription,
+}
+
+impl SpawnTaskMenuHost {
+    fn new(menu: Entity<SpawnTaskMenu>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe(&menu, |_, _, _: &DismissEvent, cx| {
+            cx.emit(DismissEvent);
+        });
+        Self {
+            menu,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Focusable for SpawnTaskMenuHost {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.menu.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<DismissEvent> for SpawnTaskMenuHost {}
+
+impl Render for SpawnTaskMenuHost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().child(self.menu.clone())
+    }
+}
+
 pub struct TerminalPanel {
     pub(crate) active_pane: Entity<Pane>,
     pub(crate) center: PaneGroup,
@@ -87,6 +126,7 @@ pub struct TerminalPanel {
     deferred_tasks: HashMap<TaskId, Task<()>>,
     assistant_enabled: bool,
     active: bool,
+    spawn_task_menu: Entity<SpawnTaskMenu>,
 }
 
 impl TerminalPanel {
@@ -94,6 +134,7 @@ impl TerminalPanel {
         let project = workspace.project();
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
+        let spawn_task_menu = cx.new(|cx| SpawnTaskMenu::new(workspace.weak_handle(), window, cx));
         let terminal_panel = Self {
             center,
             active_pane: pane,
@@ -107,6 +148,7 @@ impl TerminalPanel {
             deferred_tasks: HashMap::default(),
             assistant_enabled: false,
             active: false,
+            spawn_task_menu,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -125,6 +167,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let assistant_enabled = self.assistant_enabled;
+        let spawn_task_menu = self.spawn_task_menu.clone();
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -135,42 +178,55 @@ impl TerminalPanel {
                     .active_item()
                     .and_then(|item| item.downcast::<TerminalView>())
                     .is_some_and(|view| view.read(cx).rename_editor_is_focused(window, cx));
+                // The spawn task popover renders inside this pane's subtree, so while
+                // it holds focus `pane.has_focus` remains true for the pane that
+                // opened it (and only that pane). Checking the shared menu entity
+                // here would leak the buttons onto every other unfocused pane.
                 if !pane.has_focus(window, cx)
                     && !pane.context_menu_focused(window, cx)
                     && !has_focused_rename_editor
                 {
                     return (None, None);
                 }
-                let focus_handle = pane.focus_handle(cx);
+                let spawn_task_menu = spawn_task_menu.clone();
                 let right_children = h_flex()
                     .gap(DynamicSpacing::Base02.rems(cx))
                     .child(
-                        PopoverMenu::new("terminal-tab-bar-popover-menu")
-                            .trigger_with_tooltip(
-                                IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
-                                Tooltip::text("New…"),
-                            )
-                            .anchor(Anchor::TopRight)
-                            .with_handle(pane.new_item_context_menu_handle.clone())
-                            .menu(move |window, cx| {
-                                let focus_handle = focus_handle.clone();
-                                let menu = ContextMenu::build(window, cx, |menu, _, _| {
-                                    menu.context(focus_handle.clone())
-                                        .action(
-                                            "New Terminal",
-                                            workspace::NewTerminal::default().boxed_clone(),
+                        SplitButton::new(
+                            IconButton::new("new-terminal", IconName::Plus)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("New Terminal"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        workspace::NewTerminal::default().boxed_clone(),
+                                        cx,
+                                    );
+                                }),
+                            div()
+                                .debug_selector(|| "spawn-task".into())
+                                .child(
+                                    PopoverMenu::new("terminal-tab-bar-spawn-task-menu")
+                                        .trigger_with_tooltip(
+                                            IconButton::new("spawn-task", IconName::ChevronDown)
+                                                .icon_size(IconSize::Small),
+                                            Tooltip::text("Spawn Task"),
                                         )
-                                        // We want the focus to go back to terminal panel once task modal is dismissed,
-                                        // hence we focus that first. Otherwise, we'd end up without a focused element, as
-                                        // context menu will be gone the moment we spawn the modal.
-                                        .action(
-                                            "Spawn Task",
-                                            zed_actions::Spawn::modal().boxed_clone(),
-                                        )
-                                });
-
-                                Some(menu)
-                            }),
+                                        .anchor(Anchor::TopRight)
+                                        // `Pane::new_item_context_menu_handle` is a
+                                        // `PopoverMenuHandle<ContextMenu>` and cannot be
+                                        // reused for this menu type; the popover keeps
+                                        // the pane's focus handle focused while open.
+                                        .menu(move |window, cx| {
+                                            spawn_task_menu.update(cx, |menu, cx| {
+                                                menu.refresh(window, cx);
+                                            });
+                                            let menu = spawn_task_menu.clone();
+                                            Some(cx.new(|cx| SpawnTaskMenuHost::new(menu, cx)))
+                                        }),
+                                )
+                                .into_any_element(),
+                        )
+                        .style(SplitButtonStyle::Transparent),
                     )
                     .when(assistant_enabled, |this| {
                         this.when_some(split_context.clone(), |this, focus_handle| {
@@ -1886,14 +1942,16 @@ impl RenderOnce for InlineAssistTabBarButton {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, num::NonZero, rc::Rc};
+    use std::{cell::RefCell, num::NonZero, path::Path, rc::Rc};
 
     use super::*;
     use crate::persistence::{SerializedPane, SerializedPaneGroup};
     use gpui::{Modifiers, TestAppContext, UpdateGlobal as _, VisualTestContext};
     use pretty_assertions::assert_eq;
     use project::FakeFs;
+    use serde_json::json;
     use settings::SettingsStore;
+    use util::path;
     use workspace::{MultiWorkspace, SaveIntent, WorkspaceId};
 
     #[test]
@@ -1959,6 +2017,34 @@ mod tests {
             item_count, 5,
             "Terminal panel should bypass max_tabs limit and have all 5 terminals"
         );
+    }
+
+    #[gpui::test]
+    async fn test_spawn_task_menu_starts_idle(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    cx.new(|cx| TerminalPanel::new(workspace, window, cx))
+                })
+            })
+            .unwrap();
+
+        let (loading, task_count) = terminal_panel.read_with(cx, |panel, cx| {
+            (
+                panel.spawn_task_menu.read(cx).is_loading(),
+                panel.spawn_task_menu.read(cx).task_count(),
+            )
+        });
+        assert!(!loading);
+        assert_eq!(task_count, 0);
     }
 
     #[cfg(unix)]
@@ -3425,6 +3511,389 @@ mod tests {
         );
     }
 
+    async fn init_workspace_with_panel_and_files(
+        files: serde_json::Value,
+        root: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::WindowHandle<MultiWorkspace>,
+        Entity<TerminalPanel>,
+        Entity<Workspace>,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root, files).await;
+        let project = Project::test(fs, [Path::new(root)], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            })
+            .expect("Failed to initialize workspace with terminal panel");
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("Failed to read workspace");
+
+        (window_handle, terminal_panel, workspace)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        // The test window only lays out elements when explicitly drawn, and
+        // deferred popovers take a couple of frames to mount and focus.
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    fn last_scheduled_task(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> task::ResolvedTask {
+        let inventory = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .task_store()
+                    .read(cx)
+                    .task_inventory()
+                    .cloned()
+            })
+            .expect("project should have a task inventory");
+        let (_, task) = inventory
+            .read_with(cx, |inventory, _| inventory.last_scheduled_task(None))
+            .expect("a task should have been scheduled");
+        task
+    }
+
+    const TASKS_JSON: &str = r#"[
+        {
+            "label": "print worktree root",
+            "command": "echo",
+            "args": ["$ZED_WORKTREE_ROOT"]
+        }
+    ]"#;
+
+    #[gpui::test]
+    async fn test_tab_bar_new_terminal_button_creates_panel_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+
+        let new_terminal_button = cx
+            .debug_bounds("ICON-Plus")
+            .expect("new terminal button should render in the focused terminal tab bar");
+        let spawn_task_trigger = cx
+            .debug_bounds("spawn-task")
+            .expect("spawn task trigger should render next to the new terminal button");
+        assert!(
+            spawn_task_trigger.left() >= new_terminal_button.right(),
+            "spawn task trigger should be laid out to the right of the primary button"
+        );
+
+        let panel_items_before =
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
+        let center_items_before = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_pane().read(cx).items_len()
+        });
+
+        cx.simulate_click(new_terminal_button.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        let panel_items_after =
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
+        let center_items_after = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_pane().read(cx).items_len()
+        });
+        assert_eq!(
+            panel_items_after,
+            panel_items_before + 1,
+            "clicking the split button's primary button should add a terminal to the panel"
+        );
+        assert_eq!(
+            center_items_after, center_items_before,
+            "clicking the split button's primary button should not add a terminal to the center pane"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_spawn_task_menu_lists_and_schedules_task(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, workspace) = init_workspace_with_panel_and_files(
+            json!({
+                ".zed": { "tasks.json": TASKS_JSON },
+                "main.rs": "",
+            }),
+            path!("/project"),
+            cx,
+        )
+        .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+
+        let terminal_focus = terminal_panel.update_in(cx, |panel, window, cx| {
+            let terminal_view = panel
+                .active_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<TerminalView>())
+                .expect("panel terminal should be active");
+            let focus_handle = terminal_view.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            focus_handle
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        let spawn_task_trigger = cx
+            .debug_bounds("spawn-task")
+            .expect("spawn task trigger should render in the focused terminal tab bar");
+        cx.simulate_click(spawn_task_trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        let spawn_task_menu =
+            terminal_panel.read_with(cx, |panel, _| panel.spawn_task_menu.clone());
+        spawn_task_menu.read_with(cx, |menu, _| {
+            assert!(!menu.is_loading(), "task menu should finish loading");
+            assert_eq!(
+                menu.task_count(),
+                1,
+                "task menu should list the worktree task from .zed/tasks.json"
+            );
+        });
+
+        let task_item = cx
+            .debug_bounds("spawn-task-menu-task-0")
+            .expect("worktree task should be rendered in the spawn task menu");
+        cx.simulate_click(task_item.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        let scheduled = last_scheduled_task(&workspace, cx);
+        assert_eq!(scheduled.display_label(), "print worktree root");
+        assert_eq!(scheduled.resolved.args, vec![path!("/project").to_string()]);
+        assert_eq!(
+            scheduled.resolved.cwd.as_deref(),
+            Some(Path::new(path!("/project")))
+        );
+        assert!(
+            cx.debug_bounds("spawn-task-menu-task-0").is_none(),
+            "clicking a task should dismiss the spawn task menu"
+        );
+        assert!(
+            cx.update(|window, cx| terminal_focus.contains_focused(window, cx)),
+            "dismissing the spawn task menu should return focus to the terminal"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_spawn_task_menu_escape_restores_terminal_focus(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("escape", menu::Cancel, None)]);
+        });
+
+        let (window_handle, terminal_panel, _workspace) = init_workspace_with_panel_and_files(
+            json!({
+                ".zed": { "tasks.json": TASKS_JSON },
+                "main.rs": "",
+            }),
+            path!("/project"),
+            cx,
+        )
+        .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+
+        let terminal_focus = terminal_panel.update_in(cx, |panel, window, cx| {
+            let terminal_view = panel
+                .active_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<TerminalView>())
+                .expect("panel terminal should be active");
+            let focus_handle = terminal_view.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            focus_handle
+        });
+        cx.run_until_parked();
+
+        for open_index in 0..2 {
+            draw(cx);
+            let spawn_task_trigger = cx
+                .debug_bounds("spawn-task")
+                .expect("spawn task trigger should render in the focused terminal tab bar");
+            cx.simulate_click(spawn_task_trigger.center(), Modifiers::none());
+            cx.run_until_parked();
+            draw(cx);
+            assert!(
+                cx.debug_bounds("spawn-task-menu-task-0").is_some(),
+                "task list should render real tasks instead of the empty state"
+            );
+            assert!(
+                !cx.update(|window, cx| terminal_focus.contains_focused(window, cx)),
+                "the opened task menu should move focus away from the terminal"
+            );
+
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            draw(cx);
+            assert!(
+                cx.debug_bounds("spawn-task-menu-task-0").is_none(),
+                "escape should dismiss the spawn task menu on open #{open_index}"
+            );
+            assert!(
+                cx.update(|window, cx| terminal_focus.contains_focused(window, cx)),
+                "escape should return focus to the terminal on open #{open_index}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_spawn_task_menu_only_renders_buttons_for_focused_pane(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, _workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+
+        let second_pane = terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.new_pane_with_active_terminal(false, window, cx)
+            })
+            .await
+            .expect("failed to create second terminal pane");
+        terminal_panel.update_in(cx, |panel, window, cx| {
+            let active_pane = panel.active_pane.clone();
+            panel
+                .center
+                .split(&active_pane, &second_pane, SplitDirection::Right);
+            let terminal_view = active_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<TerminalView>())
+                .expect("panel terminal should be active");
+            let focus_handle = terminal_view.read(cx).focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        let spawn_task_trigger = cx
+            .debug_bounds("spawn-task")
+            .expect("spawn task trigger should render in the focused terminal tab bar");
+        cx.simulate_click(spawn_task_trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        let half_width = cx.update(|window, _| window.viewport_size().width / 2.0);
+        let new_terminal_bounds = cx
+            .debug_bounds("ICON-Plus")
+            .expect("the focused pane should keep rendering its tab bar buttons");
+        assert!(
+            new_terminal_bounds.center().x < half_width,
+            "while the spawn task menu is open only the pane that opened it may render tab bar buttons"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tab_bar_spawn_task_menu_empty_state_offers_modal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+
+        let spawn_task_trigger = cx
+            .debug_bounds("spawn-task")
+            .expect("spawn task trigger should render in the focused terminal tab bar");
+        cx.simulate_click(spawn_task_trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        let spawn_task_menu =
+            terminal_panel.read_with(cx, |panel, _| panel.spawn_task_menu.clone());
+        spawn_task_menu.read_with(cx, |menu, _| {
+            assert!(!menu.is_loading());
+            assert_eq!(menu.task_count(), 0);
+        });
+        let modal_fallback = cx
+            .debug_bounds("spawn-task-menu-open-modal")
+            .expect("an empty task list should still offer the Spawn Task… modal fallback");
+        cx.simulate_click(modal_fallback.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_modal::<tasks_ui::TasksModal>(cx)
+                .is_some()),
+            "clicking the Spawn Task… fallback should open the tasks modal"
+        );
+    }
+
     fn set_max_tabs(cx: &mut TestAppContext, value: Option<usize>) {
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |settings| {
@@ -3440,6 +3909,7 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
             crate::init(cx);
+            tasks_ui::init(cx);
         });
     }
 }

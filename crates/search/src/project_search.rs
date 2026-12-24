@@ -180,6 +180,10 @@ pub fn init(cx: &mut App) {
         register_workspace_action_for_present_search(
             workspace,
             |workspace, _: &menu::Cancel, window, cx| {
+                if !workspace.active_pane().read(cx).has_focus(window, cx) {
+                    cx.propagate();
+                    return;
+                }
                 if let Some(project_search_bar) = workspace
                     .active_pane()
                     .read(cx)
@@ -379,6 +383,28 @@ pub struct ProjectSearchView {
     debounced_search: Option<Task<()>>,
     last_search_signature: Option<SearchSignature>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A single aggregate accessor for the search panel shell. It exposes the
+/// editors and the render-time state the panel needs without leaking the
+/// view's internal fields or duplicating its state machine.
+pub(crate) struct ProjectSearchViewParts {
+    pub query_editor: Entity<Editor>,
+    pub replacement_editor: Entity<Editor>,
+    pub included_files_editor: Entity<Editor>,
+    pub excluded_files_editor: Entity<Editor>,
+    pub search_options: SearchOptions,
+    pub filters_enabled: bool,
+    pub replace_enabled: bool,
+    pub included_opened_only: bool,
+    pub active_match_index: Option<usize>,
+    pub match_count: usize,
+    pub limit_reached: bool,
+    pub is_search_underway: bool,
+    pub no_results_error: bool,
+    pub query_error: Option<String>,
+    pub filter_error: Option<String>,
+    pub is_collapsed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1309,7 +1335,175 @@ impl ProjectSearchView {
         self.entity.read(cx).match_ranges.clone()
     }
 
-    fn open_text_finder(
+    pub(crate) fn panel_parts(&self, cx: &App) -> ProjectSearchViewParts {
+        let model = self.entity.read(cx);
+        let no_results_error = match (&model.active_query, &model.last_search_query_text) {
+            (Some(query), Some(previous_query)) => {
+                query.as_str() == previous_query
+                    && model.search_state.no_results_so_far()
+                    && model.match_ranges.is_empty()
+            }
+            _ => false,
+        };
+        ProjectSearchViewParts {
+            query_editor: self.query_editor.clone(),
+            replacement_editor: self.replacement_editor.clone(),
+            included_files_editor: self.included_files_editor.clone(),
+            excluded_files_editor: self.excluded_files_editor.clone(),
+            search_options: self.search_options,
+            filters_enabled: self.filters_enabled,
+            replace_enabled: self.replace_enabled,
+            included_opened_only: self.included_opened_only,
+            active_match_index: self.active_match_index,
+            match_count: model.match_ranges.len(),
+            limit_reached: model.search_state.limit_reached(),
+            is_search_underway: model.pending_search.is_some(),
+            no_results_error,
+            query_error: self.panels_with_errors.get(&InputPanel::Query).cloned(),
+            filter_error: self
+                .panels_with_errors
+                .get(&InputPanel::Include)
+                .or_else(|| self.panels_with_errors.get(&InputPanel::Exclude))
+                .cloned(),
+            is_collapsed: self.results_editor.read(cx).has_any_buffer_folded(cx),
+        }
+    }
+
+    /// Toggles a search option and refreshes the search the same way the
+    /// center-pane search bar does.
+    pub(crate) fn panel_toggle_search_option(
+        &mut self,
+        option: SearchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_search_option(option, cx);
+        if self.entity.read(cx).active_query.is_some() {
+            if EditorSettings::get_global(cx).search.search_on_type && !self.is_dirty(cx) {
+                self.search(SearchMode::Refresh, cx);
+            } else {
+                self.prompt_to_save_if_dirty_then_search(window, cx)
+                    .detach_and_log_err(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn panel_toggle_opened_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_opened_only(window, cx);
+        if self.entity.read(cx).active_query.is_some() {
+            if EditorSettings::get_global(cx).search.search_on_type && !self.is_dirty(cx) {
+                self.search(SearchMode::Refresh, cx);
+            } else {
+                self.prompt_to_save_if_dirty_then_search(window, cx)
+                    .detach_and_log_err(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn panel_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replacement_editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+
+        cx.stop_propagation();
+        if EditorSettings::get_global(cx).search.search_on_type {
+            if self.query_editor.read(cx).is_empty(cx) {
+                return;
+            }
+            self.debounced_search = None;
+            if self.is_dirty(cx) {
+                self.prompt_to_save_if_dirty_then_search(window, cx)
+                    .detach_and_log_err(cx);
+            } else {
+                self.search(SearchMode::Manual, cx);
+            }
+        } else {
+            self.prompt_to_save_if_dirty_then_search(window, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub(crate) fn panel_next_history_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (editor, kind) in [
+            (self.query_editor.clone(), SearchInputKind::Query),
+            (self.included_files_editor.clone(), SearchInputKind::Include),
+            (self.excluded_files_editor.clone(), SearchInputKind::Exclude),
+        ] {
+            if editor.focus_handle(cx).is_focused(window) {
+                if !should_navigate_history(&editor, HistoryNavigationDirection::Next, cx) {
+                    cx.propagate();
+                    return;
+                }
+
+                let new_query = self.entity.update(cx, |model, cx| {
+                    let project = model.project.clone();
+                    if let Some(new_query) = project.update(cx, |project, _| {
+                        project
+                            .search_history_mut(kind)
+                            .next(model.cursor_mut(kind))
+                            .map(str::to_string)
+                    }) {
+                        Some(new_query)
+                    } else {
+                        model.cursor_mut(kind).take_draft()
+                    }
+                });
+                if let Some(new_query) = new_query {
+                    self.set_search_editor(kind, &new_query, window, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn panel_previous_history_query(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (editor, kind) in [
+            (self.query_editor.clone(), SearchInputKind::Query),
+            (self.included_files_editor.clone(), SearchInputKind::Include),
+            (self.excluded_files_editor.clone(), SearchInputKind::Exclude),
+        ] {
+            if editor.focus_handle(cx).is_focused(window) {
+                if !should_navigate_history(&editor, HistoryNavigationDirection::Previous, cx) {
+                    cx.propagate();
+                    return;
+                }
+
+                if editor.read(cx).text(cx).is_empty()
+                    && let Some(new_query) = self
+                        .entity
+                        .read(cx)
+                        .project
+                        .read(cx)
+                        .search_history(kind)
+                        .current(self.entity.read(cx).cursor(kind))
+                        .map(str::to_string)
+                {
+                    self.set_search_editor(kind, &new_query, window, cx);
+                    return;
+                }
+
+                let current_query = editor.read(cx).text(cx);
+                if let Some(new_query) = self.entity.update(cx, |model, cx| {
+                    let project = model.project.clone();
+                    project.update(cx, |project, _| {
+                        project
+                            .search_history_mut(kind)
+                            .previous(model.cursor_mut(kind), &current_query)
+                            .map(str::to_string)
+                    })
+                }) {
+                    self.set_search_editor(kind, &new_query, window, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_text_finder(
         &mut self,
         _: &OpenTextFinder,
         window: &mut Window,
@@ -1357,7 +1551,12 @@ impl ProjectSearchView {
         self.adjust_query_regex_language(cx);
     }
 
-    fn toggle_replace(&mut self, _: &ToggleReplace, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_replace(
+        &mut self,
+        _: &ToggleReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.replace_enabled = !self.replace_enabled;
         let editor_to_focus = if self.replace_enabled {
             self.replacement_editor.focus_handle(cx)
@@ -1368,7 +1567,7 @@ impl ProjectSearchView {
         cx.notify();
     }
 
-    fn toggle_filters_ui(
+    pub(crate) fn toggle_filters_ui(
         &mut self,
         _: &ToggleFilters,
         window: &mut Window,
@@ -1400,7 +1599,12 @@ impl ProjectSearchView {
         self.replacement_editor.read(cx).text(cx)
     }
 
-    fn replace_next(&mut self, _: &ReplaceNext, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn replace_next(
+        &mut self,
+        _: &ReplaceNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.entity.read(cx).pending_search.is_some() {
             self.pending_replace_next = self.entity.read(cx).phase == SearchPhase::Confirmed;
             return;
@@ -1435,7 +1639,12 @@ impl ProjectSearchView {
         }
     }
 
-    fn replace_all(&mut self, _: &ReplaceAll, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn replace_all(
+        &mut self,
+        _: &ReplaceAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.entity.read(cx).pending_search.is_some() {
             self.pending_replace_all = self.entity.read(cx).phase == SearchPhase::Confirmed;
             return;
@@ -1480,7 +1689,7 @@ impl ProjectSearchView {
         });
     }
 
-    fn toggle_all_search_results(
+    pub(crate) fn toggle_all_search_results(
         &mut self,
         _: &ToggleAllSearchResults,
         window: &mut Window,
@@ -2267,7 +2476,12 @@ impl ProjectSearchView {
         Ok(PathMatcher::new(&queries, path_style)?)
     }
 
-    fn select_match(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_match(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.active_match_index {
             let match_ranges = self.entity.read(cx).match_ranges.clone();
             if match_ranges.is_empty() {
@@ -2311,12 +2525,59 @@ impl ProjectSearchView {
         }
     }
 
-    fn focus_query_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_query_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.query_editor.update(cx, |query_editor, cx| {
             query_editor.select_all(&SelectAll, window, cx);
         });
         let editor_handle = self.query_editor.focus_handle(cx);
         window.focus(&editor_handle, cx);
+    }
+
+    /// Toggles keyboard focus between the search inputs and the results for the
+    /// left-dock search panel: escape moves from the inputs into the results
+    /// (when there are matches), and from the results back to the query.
+    pub(crate) fn panel_toggle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.results_editor.focus_handle(cx).is_focused(window) {
+            cx.stop_propagation();
+            self.focus_query_editor(window, cx);
+        } else if !self.entity.read(cx).match_ranges.is_empty() {
+            cx.stop_propagation();
+            self.focus_results_editor(window, cx);
+        }
+    }
+
+    /// Moves focus to the next (or previous) visible search input, wrapping
+    /// around, mirroring the center-pane search bar's Tab/Backtab handling.
+    pub(crate) fn cycle_field(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut views = vec![self.query_editor.focus_handle(cx)];
+        if self.replace_enabled {
+            views.push(self.replacement_editor.focus_handle(cx));
+        }
+        if self.filters_enabled {
+            views.extend([
+                self.included_files_editor.focus_handle(cx),
+                self.excluded_files_editor.focus_handle(cx),
+            ]);
+        }
+        let Some(current_index) = views.iter().position(|focus| focus.is_focused(window)) else {
+            // Focus is outside the text fields (e.g. in the results editor):
+            // consume the keystroke so Tab cannot escape the panel.
+            cx.stop_propagation();
+            return;
+        };
+
+        let new_index = match direction {
+            Direction::Next => (current_index + 1) % views.len(),
+            Direction::Prev if current_index == 0 => views.len() - 1,
+            Direction::Prev => (current_index - 1) % views.len(),
+        };
+        window.focus(&views[new_index], cx);
+        cx.stop_propagation();
     }
 
     /// Apply some state (from the textfinder) to the project search UI
@@ -2585,7 +2846,7 @@ impl ProjectSearchView {
         }
     }
 
-    fn move_focus_to_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn move_focus_to_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.results_editor.focus_handle(cx).is_focused(window)
             && !self.entity.read(cx).match_ranges.is_empty()
         {
@@ -2682,32 +2943,7 @@ impl ProjectSearchBar {
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search_view) = self.active_project_search.as_ref() {
             search_view.update(cx, |search_view, cx| {
-                if search_view
-                    .replacement_editor
-                    .focus_handle(cx)
-                    .is_focused(window)
-                {
-                    return;
-                }
-
-                cx.stop_propagation();
-                if EditorSettings::get_global(cx).search.search_on_type {
-                    if search_view.query_editor.read(cx).is_empty(cx) {
-                        return;
-                    }
-                    search_view.debounced_search = None;
-                    if search_view.is_dirty(cx) {
-                        search_view
-                            .prompt_to_save_if_dirty_then_search(window, cx)
-                            .detach_and_log_err(cx);
-                    } else {
-                        search_view.search(SearchMode::Manual, cx);
-                    }
-                } else {
-                    search_view
-                        .prompt_to_save_if_dirty_then_search(window, cx)
-                        .detach_and_log_err(cx);
-                }
+                search_view.panel_confirm(window, cx);
             });
         }
     }
@@ -2729,36 +2965,11 @@ impl ProjectSearchBar {
     }
 
     fn cycle_field(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
-        let active_project_search = match &self.active_project_search {
-            Some(active_project_search) => active_project_search,
-            None => return,
-        };
-
-        active_project_search.update(cx, |project_view, cx| {
-            let mut views = vec![project_view.query_editor.focus_handle(cx)];
-            if project_view.replace_enabled {
-                views.push(project_view.replacement_editor.focus_handle(cx));
-            }
-            if project_view.filters_enabled {
-                views.extend([
-                    project_view.included_files_editor.focus_handle(cx),
-                    project_view.excluded_files_editor.focus_handle(cx),
-                ]);
-            }
-            let current_index = match views.iter().position(|focus| focus.is_focused(window)) {
-                Some(index) => index,
-                None => return,
-            };
-
-            let new_index = match direction {
-                Direction::Next => (current_index + 1) % views.len(),
-                Direction::Prev if current_index == 0 => views.len() - 1,
-                Direction::Prev => (current_index - 1) % views.len(),
-            };
-            let next_focus_handle = &views[new_index];
-            window.focus(next_focus_handle, cx);
-            cx.stop_propagation();
-        });
+        if let Some(active_project_search) = self.active_project_search.as_ref() {
+            active_project_search.update(cx, |project_view, cx| {
+                project_view.cycle_field(direction, window, cx);
+            });
+        }
     }
 
     pub(crate) fn toggle_search_option(

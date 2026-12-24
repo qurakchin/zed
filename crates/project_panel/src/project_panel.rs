@@ -1,3 +1,4 @@
+mod open_editors;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -19,9 +20,9 @@ use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
     ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
-    DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
-    FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, KeyContext,
-    ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
+    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point,
     PromptLevel, Render, ScrollStrategy, Stateful, Styled, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
@@ -170,6 +171,9 @@ pub struct ProjectPanel {
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     state: State,
+    open_editors: Vec<open_editors::OpenEditorEntry>,
+    open_editors_collapsed: bool,
+    open_editor_subscriptions: HashMap<EntityId, Subscription>,
 }
 
 struct UpdateVisibleEntriesTask {
@@ -934,8 +938,34 @@ impl ProjectPanel {
                     project.read(cx).is_via_collab(),
                     &cx,
                 ),
+                open_editors: Vec::new(),
+                open_editors_collapsed: false,
+                open_editor_subscriptions: HashMap::default(),
             };
             this.update_visible_entries(None, false, false, window, cx);
+
+            if let Some(workspace) = this.workspace.upgrade() {
+                cx.subscribe_in(
+                    &workspace,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        workspace::Event::PaneAdded(_)
+                        | workspace::Event::PaneRemoved
+                        | workspace::Event::ItemAdded { .. }
+                        | workspace::Event::ItemRemoved { .. }
+                        | workspace::Event::ActiveItemChanged => {
+                            this.sync_open_editors(window, cx);
+                        }
+                        _ => {}
+                    },
+                )
+                .detach();
+            }
+            // `new` runs inside `Workspace::update`, so the initial sync must
+            // wait until that update finishes before reading the workspace.
+            cx.defer_in(window, |this, window, cx| {
+                this.sync_open_editors(window, cx);
+            });
 
             this
         });
@@ -5225,6 +5255,238 @@ impl ProjectPanel {
         }
     }
 
+    fn sync_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            self.open_editors.clear();
+            self.open_editor_subscriptions.clear();
+            cx.notify();
+            return;
+        };
+
+        let mut entries = {
+            let workspace_ref = workspace.read(cx);
+            open_editors::collect_open_editors(&workspace_ref, cx)
+        };
+
+        // Pane removal does not emit per-item `ItemRemoved` events, so
+        // pruning against the full set of live items is also what drops the
+        // subscriptions belonging to a removed pane.
+        let live_item_ids: HashSet<EntityId> = entries.iter().map(|entry| entry.item_id).collect();
+        open_editors::retain_live_subscriptions(
+            &mut self.open_editor_subscriptions,
+            &live_item_ids,
+        );
+
+        let missing_handles = {
+            let workspace_ref = workspace.read(cx);
+            entries
+                .iter()
+                .filter(|entry| !self.open_editor_subscriptions.contains_key(&entry.item_id))
+                .filter_map(|entry| {
+                    open_editors::find_item_handle(&workspace_ref, cx, entry)
+                        .map(|item| (entry.item_id, item))
+                })
+                .collect::<Vec<_>>()
+        };
+        let missing_ids: HashSet<EntityId> = missing_handles
+            .iter()
+            .map(|(item_id, _)| *item_id)
+            .collect();
+        entries.retain(|entry| {
+            self.open_editor_subscriptions.contains_key(&entry.item_id)
+                || missing_ids.contains(&entry.item_id)
+        });
+
+        let panel = cx.entity().downgrade();
+        for (item_id, item) in missing_handles {
+            let panel = panel.clone();
+            let subscription = item.subscribe_to_item_events(
+                window,
+                cx,
+                Box::new(move |event, window, cx| {
+                    if let workspace::item::ItemEvent::UpdateTab = event {
+                        if let Some(panel) = panel.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                // Titles (and therefore sort keys) or dirty state
+                                // changed; re-collect so the row order stays current.
+                                panel.sync_open_editors(window, cx);
+                            });
+                        }
+                    }
+                }),
+            );
+            self.open_editor_subscriptions.insert(item_id, subscription);
+        }
+
+        self.open_editors = entries;
+        cx.notify();
+    }
+
+    fn render_open_editors(&self, cx: &mut Context<Self>) -> Div {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div();
+        };
+        let drag_and_drop = ProjectPanelSettings::get_global(cx).drag_and_drop;
+
+        let header = h_flex()
+            .id("open-editors-header")
+            .debug_selector(|| "open-editors-header".into())
+            .cursor_pointer()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(
+                Icon::new(if self.open_editors_collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .color(Color::Muted),
+            )
+            .child(Label::new("Open Editors").single_line().color(Color::Muted))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_editors_collapsed = !this.open_editors_collapsed;
+                cx.notify();
+            }));
+
+        let mut rows = v_flex();
+        if !self.open_editors_collapsed {
+            for (row_index, entry) in self.open_editors.iter().enumerate() {
+                let info = {
+                    let workspace_ref = workspace.read(cx);
+                    open_editors::open_editor_row_info(&workspace_ref, cx, entry)
+                };
+                let Some(info) = info else {
+                    continue;
+                };
+                rows = rows.child(Self::render_open_editor_row(entry, &info, row_index, cx));
+            }
+        }
+
+        v_flex()
+            .when(drag_and_drop, |this| {
+                this.on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drag_move::<DraggedSelection>(cx.listener(|this, _, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(|this, _: &ExternalPaths, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(|this, _: &DraggedSelection, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+            })
+            .child(header)
+            .child(rows)
+    }
+
+    fn render_open_editor_row(
+        entry: &open_editors::OpenEditorEntry,
+        info: &open_editors::OpenEditorRowInfo,
+        row_index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = ProjectPanelSettings::get_global(cx);
+        let colors = get_item_color(false, cx);
+
+        // Key element state by item rather than row position so hover and
+        // close-button state stay attached to the editor when rows reorder.
+        let item_key = format!("{:?}", entry.item_id);
+        let row_id = SharedString::from(format!("open-editor-row-{}", item_key));
+        let item_id = SharedString::from(format!("open-editor-item-{}", item_key));
+        let close_button_id = SharedString::from(format!("open-editor-close-{}", item_key));
+        let hover_group = SharedString::from(format!("open-editor-hover-{}", item_key));
+
+        let title_color = if info.has_deleted_file {
+            Color::Disabled
+        } else if info.is_preview {
+            Color::Muted
+        } else {
+            Color::Default
+        };
+
+        let icon = if settings.file_icons {
+            info.project_path
+                .as_ref()
+                .and_then(|project_path| FileIcons::get_icon(project_path.path.as_std_path(), cx))
+        } else {
+            None
+        };
+
+        let entry_for_activate = entry.clone();
+        let entry_for_close = entry.clone();
+
+        div()
+            .id(row_id)
+            .debug_selector(move || format!("open-editor-row-{}", row_index))
+            .w_full()
+            .group(hover_group.clone())
+            .cursor_pointer()
+            .when(info.is_active, |this| this.bg(colors.marked))
+            .hover(|style| style.bg(colors.hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let Some(workspace) = this.workspace.upgrade() else {
+                    return;
+                };
+                workspace.update(cx, |workspace, cx| {
+                    open_editors::activate_open_editor(&entry_for_activate, workspace, window, cx);
+                });
+            }))
+            .child(
+                ListItem::new(item_id)
+                    .spacing(match settings.entry_spacing {
+                        ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                        ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+                    })
+                    .selectable(false)
+                    .when_some(icon, |this, glyph| {
+                        this.start_slot(Icon::from_path(glyph).color(Color::Muted))
+                    })
+                    .child(
+                        Label::new(info.title.clone())
+                            .single_line()
+                            .color(title_color),
+                    )
+                    .end_slot(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_none()
+                            .pr_3()
+                            .when(info.is_dirty, |this| {
+                                this.child(Indicator::dot().color(Color::Muted))
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("open-editor-close-{}", row_index)
+                                    })
+                                    .visible_on_hover(hover_group)
+                                    .child(
+                                        IconButton::new(close_button_id, IconName::Close)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text("Close"))
+                                            .on_click(cx.listener(move |_this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                open_editors::close_open_editor(
+                                                    &entry_for_close,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn clear_drag_state(&mut self, cx: &mut Context<Self>) {
         let had_drag_state = self.drag_target_entry.take().is_some()
             | self.folded_directory_drag_target.take().is_some()
@@ -7581,6 +7843,11 @@ impl Render for ProjectPanel {
         }
 
         let has_worktree = !self.state.visible_entries.is_empty();
+        let open_editors_section = if !self.open_editors.is_empty() {
+            Some(self.render_open_editors(cx))
+        } else {
+            None
+        };
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -7614,7 +7881,6 @@ impl Render for ProjectPanel {
                 .iter()
                 .map(|worktree| worktree.entries.len())
                 .sum();
-
             fn handle_drag_move<T: 'static>(
                 this: &mut ProjectPanel,
                 e: &DragMoveEvent<T>,
@@ -7780,6 +8046,7 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .when_some(open_editors_section, |this, section| this.child(section))
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
@@ -8205,6 +8472,7 @@ impl Render for ProjectPanel {
             v_flex()
                 .id("empty-project_panel-wrapper")
                 .size_full()
+                .when_some(open_editors_section, |this, section| this.child(section))
                 .child(
                     ProjectEmptyState::new(
                         "Project Panel",

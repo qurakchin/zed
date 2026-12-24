@@ -18624,6 +18624,7 @@ dependencies = [
  "shellexpand",
  "shlex 2.0.1",
  "task",
+ "tasks_ui",
  "terminal",
  "theme",
  "theme_settings",
