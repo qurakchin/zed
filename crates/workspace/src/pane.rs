@@ -2953,7 +2953,7 @@ impl Pane {
                 .h(Tab::container_height(cx))
                 .flex_grow_1()
                 .into_any_element(),
-            TabOrientation::Vertical => target
+            TabOrientation::Vertical | TabOrientation::VerticalRight => target
                 .w_full()
                 .h(Tab::container_height(cx))
                 .flex_none()
@@ -3153,7 +3153,7 @@ impl Pane {
                                 styled_tab = styled_tab.border_r_2();
                             }
                         }
-                        TabOrientation::Vertical => {
+                        TabOrientation::Vertical | TabOrientation::VerticalRight => {
                             if ix < dragged_tab.ix {
                                 styled_tab = styled_tab.border_t_2();
                             } else if ix > dragged_tab.ix {

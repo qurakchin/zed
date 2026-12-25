@@ -18,7 +18,10 @@ use gpui::{
 use itertools::Itertools;
 use project::{Fs, Project};
 
-use settings::{DockPanelButtonPosition, Settings, TerminalDockPosition, TerminalTabBarLayout};
+use settings::{
+    DockPanelButtonPosition, Settings, TerminalDockPosition, TerminalTabBarLayout,
+    TerminalTabBarSide,
+};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
 use tasks_ui::SpawnTaskMenu;
 use terminal::{Terminal, terminal_settings::TerminalSettings};
@@ -168,17 +171,32 @@ impl TerminalPanel {
         terminal_panel
     }
 
+    /// Whether the unified tab bar's action buttons are hosted in the bottom
+    /// dock header, on the same row as the dock's panel buttons.
+    fn buttons_in_dock_header(&self, window: &Window, cx: &App) -> bool {
+        self.position(window, cx) == DockPosition::Bottom
+            && DockSettings::get_global(cx).bottom_panel_buttons
+                == DockPanelButtonPosition::DockHeader
+            && !self.active_pane.read(cx).is_zoomed()
+    }
+
     /// Whether the unified tab bar is hosted in the bottom dock header.
     ///
     /// The tab bar moves into the header only when the terminal sits in the
     /// bottom dock with dock-header panel buttons, uses horizontal tabs, and is
-    /// not zoomed. Otherwise it stays in the panel body.
+    /// not zoomed. Otherwise it stays in the panel body. With vertical tabs the
+    /// bar remains in the panel body, while its action buttons still move into
+    /// the dock header.
     fn host_in_dock_header(&self, window: &Window, cx: &App) -> bool {
-        self.position(window, cx) == DockPosition::Bottom
-            && DockSettings::get_global(cx).bottom_panel_buttons
-                == DockPanelButtonPosition::DockHeader
+        self.buttons_in_dock_header(window, cx)
             && TerminalSettings::get_global(cx).tab_bar_layout == TerminalTabBarLayout::Horizontal
-            && !self.active_pane.read(cx).is_zoomed()
+    }
+
+    fn has_tab_bar_items(&self, cx: &App) -> bool {
+        self.center
+            .panes()
+            .into_iter()
+            .any(|pane| pane.read(cx).items_len() > 0)
     }
 
     pub fn set_assistant_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -325,9 +343,15 @@ impl TerminalPanel {
         let active_group_ix = panes
             .iter()
             .position(|pane| pane.entity_id() == active_pane_id);
+        let settings = TerminalSettings::get_global(cx);
+        let tab_bar_side = settings.tab_bar_side;
+        let tab_bar_width = settings.tab_bar_width;
         let tab_orientation = match orientation {
             TerminalTabBarLayout::Horizontal => TabOrientation::Horizontal,
-            TerminalTabBarLayout::Vertical => TabOrientation::Vertical,
+            TerminalTabBarLayout::Vertical => match tab_bar_side {
+                TerminalTabBarSide::Left => TabOrientation::Vertical,
+                TerminalTabBarSide::Right => TabOrientation::VerticalRight,
+            },
         };
 
         let total_tabs: usize = panes.iter().map(|pane| pane.read(cx).items_len()).sum();
@@ -393,7 +417,13 @@ impl TerminalPanel {
             children.push(drop_target);
         }
 
-        let buttons = self.render_tab_bar_buttons(cx);
+        let buttons_in_header = orientation == TerminalTabBarLayout::Vertical
+            && self.buttons_in_dock_header(window, cx);
+        let buttons = if buttons_in_header {
+            None
+        } else {
+            self.render_tab_bar_buttons(cx)
+        };
         match orientation {
             TerminalTabBarLayout::Horizontal => {
                 let tab_bar = TabBar::new("terminal-tab-bar")
@@ -414,15 +444,21 @@ impl TerminalPanel {
                 )
             }
             TerminalTabBarLayout::Vertical => {
+                let border_color = cx.theme().colors().border;
                 let mut tab_bar = v_flex()
                     .id("terminal-vertical-tab-bar")
                     .debug_selector(|| "terminal-unified-tab-bar".into())
                     .flex_none()
-                    .w(px(180.))
+                    .w(tab_bar_width)
                     .h_full()
                     .bg(cx.theme().colors().tab_bar_background)
-                    .border_r_1()
-                    .border_color(cx.theme().colors().border);
+                    .when(tab_bar_side == TerminalTabBarSide::Left, |this| {
+                        this.border_r_1()
+                    })
+                    .when(tab_bar_side == TerminalTabBarSide::Right, |this| {
+                        this.border_l_1()
+                    })
+                    .border_color(border_color);
                 if let Some(buttons) = buttons {
                     tab_bar = tab_bar.child(
                         h_flex()
@@ -431,7 +467,7 @@ impl TerminalPanel {
                             .px_1()
                             .py_1()
                             .border_b_1()
-                            .border_color(cx.theme().colors().border)
+                            .border_color(border_color)
                             .child(buttons),
                     );
                 }
@@ -1816,29 +1852,41 @@ impl Render for TerminalPanel {
                                 }),
                         )
                         .into_any_element(),
-                    TerminalTabBarLayout::Vertical => h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .relative()
-                        .when_some(unified_tab_bar, |this, tab_bar| this.child(tab_bar))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .relative()
-                                .child(center)
-                                .when_some(restoring_placeholder, |this, placeholder| {
-                                    this.child(placeholder)
-                                }),
-                        )
-                        .into_any_element(),
+                    TerminalTabBarLayout::Vertical => {
+                        let tab_bar_side = TerminalSettings::get_global(cx).tab_bar_side;
+                        let content_area = v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
+                            .child(center)
+                            .when_some(restoring_placeholder, |this, placeholder| {
+                                this.child(placeholder)
+                            })
+                            .into_any_element();
+                        let mut row = h_flex().flex_1().min_h_0().w_full().relative();
+                        match tab_bar_side {
+                            TerminalTabBarSide::Left => {
+                                row = row.when_some(unified_tab_bar, |this, tab_bar| {
+                                    this.child(tab_bar)
+                                });
+                                row = row.child(content_area);
+                            }
+                            TerminalTabBarSide::Right => {
+                                row = row.child(content_area);
+                                row = row.when_some(unified_tab_bar, |this, tab_bar| {
+                                    this.child(tab_bar)
+                                });
+                            }
+                        }
+                        row.into_any_element()
+                    }
                 };
                 registrar
                     .track_focus(&self.focus_handle)
                     .size_full()
                     .relative()
+                    .flex()
                     .flex_col()
                     .child(content)
             })
@@ -2130,10 +2178,16 @@ impl Panel for TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.host_in_dock_header(window, cx) {
-            return None;
+        if self.host_in_dock_header(window, cx) {
+            return self.render_unified_tab_bar(TerminalTabBarLayout::Horizontal, window, cx);
         }
-        self.render_unified_tab_bar(TerminalTabBarLayout::Horizontal, window, cx)
+        if self.buttons_in_dock_header(window, cx)
+            && TerminalSettings::get_global(cx).tab_bar_layout == TerminalTabBarLayout::Vertical
+            && self.has_tab_bar_items(cx)
+        {
+            return self.render_tab_bar_buttons(cx);
+        }
+        None
     }
 
     fn activation_priority(&self) -> u32 {
@@ -4276,15 +4330,42 @@ mod tests {
             .expect("buttons should render at the top of the vertical tab bar");
         assert!(
             plus.top() >= vertical_bounds.top() && plus.center().y < vertical_bounds.center().y,
-            "buttons should sit in the top row of the vertical tab bar: button {:?}, bar {:?}",
+            "buttons should sit in the top row of the vertical tab bar without dock header placement: button {:?}, bar {:?}",
             plus,
             vertical_bounds
         );
 
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.terminal.get_or_insert_default().tab_bar_layout =
-                    Some(settings::TerminalTabBarLayout::Horizontal);
+                let terminal = settings.terminal.get_or_insert_default();
+                terminal.tab_bar_side = Some(settings::TerminalTabBarSide::Right);
+                terminal.tab_bar_width = Some(settings::PixelSetting(240.0));
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        let right_bounds = cx
+            .debug_bounds("terminal-unified-tab-bar")
+            .expect("unified tab bar should render on the right side");
+        assert!(
+            right_bounds.size.width >= px(239.) && right_bounds.size.width <= px(241.),
+            "vertical tab bar should honor tab_bar_width, got {:?}",
+            right_bounds
+        );
+        assert!(
+            right_bounds.left() > vertical_bounds.left() + px(100.),
+            "right-side tab bar should move to the other side of the content: left side {:?}, right side {:?}",
+            vertical_bounds,
+            right_bounds
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                let terminal = settings.terminal.get_or_insert_default();
+                terminal.tab_bar_side = Some(settings::TerminalTabBarSide::Left);
+                terminal.tab_bar_width = Some(settings::PixelSetting(180.0));
+                terminal.tab_bar_layout = Some(settings::TerminalTabBarLayout::Horizontal);
             });
         });
         cx.run_until_parked();
@@ -4297,6 +4378,67 @@ mod tests {
                 && restored_bounds.size.height == horizontal_bounds.size.height,
             "tab bar should return to its horizontal geometry, got {:?}",
             restored_bounds
+        );
+    }
+
+    #[gpui::test]
+    async fn test_vertical_tab_bar_buttons_hosted_in_dock_header(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(settings::DockPanelButtonPosition::DockHeader);
+                settings.terminal.get_or_insert_default().tab_bar_layout =
+                    Some(settings::TerminalTabBarLayout::Vertical);
+            });
+        });
+        cx.run_until_parked();
+        if !workspace.read_with(cx, |workspace, cx| {
+            workspace.bottom_dock().read(cx).is_open()
+        }) {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.toggle_dock(DockPosition::Bottom, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        draw(cx);
+
+        let panel_icon = cx
+            .debug_bounds("ICON-TerminalAlt")
+            .expect("terminal panel icon should render in the dock header");
+        let plus = cx
+            .debug_bounds("ICON-Plus")
+            .expect("tab bar buttons should render alongside the dock header panel buttons");
+        assert!(
+            (plus.center().y - panel_icon.center().y).abs() <= px(2.),
+            "tab bar buttons should share the dock header row with the panel buttons: button {:?}, panel icon {:?}",
+            plus,
+            panel_icon
+        );
+        let vertical_bounds = cx
+            .debug_bounds("terminal-unified-tab-bar")
+            .expect("vertical tab bar should stay in the panel body");
+        assert!(
+            plus.center().y < vertical_bounds.top(),
+            "tab bar buttons should sit in the dock header above the vertical tab bar: button {:?}, bar {:?}",
+            plus,
+            vertical_bounds
         );
     }
 

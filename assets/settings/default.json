@@ -2365,6 +2365,10 @@
     "bell": "off",
     // The layout of the terminal panel's tab bar: "horizontal" | "vertical".
     "tab_bar_layout": "horizontal",
+    // Which side of the terminal panel the vertical tab bar is placed on: "left" | "right".
+    "tab_bar_side": "left",
+    // The width of the vertical terminal tab bar in pixels.
+    "tab_bar_width": 180.0,
   },
   "code_actions_on_format": {},
   // Settings related to running tasks.

@@ -35,8 +35,12 @@ pub enum TabOrientation {
     /// The tab is laid out horizontally.
     #[default]
     Horizontal,
-    /// The tab fills the width of a vertical tab bar.
+    /// The tab fills the width of a vertical tab bar placed on the left; the
+    /// selected indicator is drawn on the left edge.
     Vertical,
+    /// The tab fills the width of a vertical tab bar placed on the right; the
+    /// selected indicator is drawn on the right edge.
+    VerticalRight,
 }
 
 #[derive(IntoElement, RegisterComponent)]
@@ -198,18 +202,32 @@ impl RenderOnce for Tab {
                 })
                 .cursor_pointer()
                 .child(content),
-            TabOrientation::Vertical => self
-                .div
-                .w_full()
-                .h(Tab::container_height(cx))
-                .flex_none()
-                .overflow_hidden()
-                .bg(tab_bg)
-                .border_color(cx.theme().colors().border)
-                .border_b_1()
-                .when(self.selected, |this| this.border_l_2())
-                .cursor_pointer()
-                .child(content.min_w_0().w_full()),
+            TabOrientation::Vertical | TabOrientation::VerticalRight => {
+                let indicator_on_left = matches!(self.orientation, TabOrientation::Vertical);
+                self.div
+                    .relative()
+                    .w_full()
+                    .h(Tab::container_height(cx))
+                    .flex_none()
+                    .overflow_hidden()
+                    .bg(tab_bg)
+                    .border_color(cx.theme().colors().border)
+                    .border_b_1()
+                    .when(self.selected, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .when(indicator_on_left, |this| this.left_0())
+                                .when(!indicator_on_left, |this| this.right_0())
+                                .w(px(2.))
+                                .bg(cx.theme().colors().border),
+                        )
+                    })
+                    .cursor_pointer()
+                    .child(content.min_w_0().w_full())
+            }
         }
     }
 }

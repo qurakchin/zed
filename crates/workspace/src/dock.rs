@@ -1388,13 +1388,9 @@ impl Render for Dock {
                         .cached(StyleRefinement::default().v_flex().size_full())
                 };
                 if header_enabled {
-                    div()
-                        .flex_1()
-                        .map(|this| match position {
-                            DockPosition::Bottom => this.min_h_0(),
-                            _ => this.min_w_0(),
-                        })
-                        .child(panel_content())
+                    // With a header the dock root is always a column flex
+                    // container, so the panel wrapper's main axis is vertical.
+                    div().flex_1().min_h_0().child(panel_content())
                 } else {
                     div()
                         .map(|this| match position.axis() {

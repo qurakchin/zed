@@ -558,6 +558,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::BottomDockLayout>(render_dropdown)
         .add_basic_renderer::<settings::DockPanelButtonPosition>(render_dropdown)
         .add_basic_renderer::<settings::TerminalTabBarLayout>(render_dropdown)
+        .add_basic_renderer::<settings::TerminalTabBarSide>(render_dropdown)
         .add_basic_renderer::<settings::OnLastWindowClosed>(render_dropdown)
         .add_basic_renderer::<settings::CliDefaultOpenBehavior>(render_dropdown)
         .add_basic_renderer::<settings::DefaultOpenBehavior>(render_dropdown)

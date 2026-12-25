@@ -5574,7 +5574,12 @@ impl ProjectPanel {
                 cx.notify();
             }));
 
-        let mut rows = v_flex();
+        // Cap the section so a long open-editors list cannot push the project
+        // entries list out of the panel; the section scrolls on its own.
+        let mut rows = v_flex()
+            .id("open-editors-rows")
+            .max_h(px(240.))
+            .overflow_y_scroll();
         if !self.open_editors_collapsed {
             for (row_index, entry) in self.open_editors.iter().enumerate() {
                 let info = {

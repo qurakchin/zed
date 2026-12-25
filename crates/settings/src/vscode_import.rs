@@ -952,6 +952,8 @@ impl VsCodeSettings {
             dock: None,
             starts_open: None,
             tab_bar_layout: None,
+            tab_bar_side: None,
+            tab_bar_width: None,
             font_fallbacks,
             font_family,
             font_features: None,

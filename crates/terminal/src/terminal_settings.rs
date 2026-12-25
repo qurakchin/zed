@@ -7,8 +7,8 @@ pub use settings::AlternateScroll;
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
-    TerminalDockPosition, TerminalLineHeight, TerminalTabBarLayout, VenvSettings, WorkingDirectory,
-    merge_from::MergeFrom,
+    TerminalDockPosition, TerminalLineHeight, TerminalTabBarLayout, TerminalTabBarSide, VenvSettings,
+    WorkingDirectory, merge_from::MergeFrom,
 };
 use task::Shell;
 use theme_settings::FontFamilyName;
@@ -53,6 +53,8 @@ pub struct TerminalSettings {
     pub show_count_badge: bool,
     pub bell: TerminalBell,
     pub tab_bar_layout: TerminalTabBarLayout,
+    pub tab_bar_side: TerminalTabBarSide,
+    pub tab_bar_width: Pixels,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -139,6 +141,8 @@ impl settings::Settings for TerminalSettings {
             show_count_badge: user_content.show_count_badge.unwrap(),
             bell: user_content.bell.unwrap(),
             tab_bar_layout: user_content.tab_bar_layout.unwrap(),
+            tab_bar_side: user_content.tab_bar_side.unwrap(),
+            tab_bar_width: user_content.tab_bar_width.unwrap().into_gpui(),
         }
     }
 }
@@ -183,13 +187,32 @@ mod tests {
             store.get::<TerminalSettings>(None).tab_bar_layout,
             TerminalTabBarLayout::Horizontal
         );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_side,
+            TerminalTabBarSide::Left
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_width,
+            gpui::px(180.)
+        );
 
         store
-            .set_user_settings(r#"{"terminal": {"tab_bar_layout": "vertical"}}"#, cx)
+            .set_user_settings(
+                r#"{"terminal": {"tab_bar_layout": "vertical", "tab_bar_side": "right", "tab_bar_width": 240}}"#,
+                cx,
+            )
             .expect("user terminal settings must parse");
         assert_eq!(
             store.get::<TerminalSettings>(None).tab_bar_layout,
             TerminalTabBarLayout::Vertical
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_side,
+            TerminalTabBarSide::Right
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_width,
+            gpui::px(240.)
         );
     }
 
