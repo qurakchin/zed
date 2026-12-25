@@ -138,6 +138,18 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_sign_in: Option<bool>,
+    /// Whether to show the sidebar toggle button in the title bar.
+    ///
+    /// Default: true
+    pub show_sidebar_toggle: Option<bool>,
+    /// Whether to show the right dock toggle button in the title bar.
+    ///
+    /// Default: true
+    pub show_right_dock_toggle: Option<bool>,
+    /// Whether to show the bottom dock toggle button in the title bar.
+    ///
+    /// Default: true
+    pub show_bottom_dock_toggle: Option<bool>,
     /// Whether to show the user menu button in the title bar.
     ///
     /// Default: true
@@ -158,4 +170,29 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: "platform_default"
     pub button_layout: Option<WindowButtonLayoutContent>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_dock_toggle_settings() {
+        let default: TitleBarSettingsContent = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default.show_sidebar_toggle, None);
+        assert_eq!(default.show_right_dock_toggle, None);
+        assert_eq!(default.show_bottom_dock_toggle, None);
+
+        let content: TitleBarSettingsContent = serde_json::from_value(json!({
+            "show_sidebar_toggle": false,
+            "show_right_dock_toggle": false,
+            "show_bottom_dock_toggle": true,
+        }))
+        .unwrap();
+        assert_eq!(content.show_sidebar_toggle, Some(false));
+        assert_eq!(content.show_right_dock_toggle, Some(false));
+        assert_eq!(content.show_bottom_dock_toggle, Some(true));
+    }
 }

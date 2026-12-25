@@ -61,9 +61,10 @@ use std::{
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, ContextMenuEntry, DecoratedIcon, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
+    WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -73,8 +74,9 @@ use util::{
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
-    DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
-    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
+    CloseAllItems, CloseCleanItems, CloseOtherItems, DraggedSelection, OpenInTerminal, OpenMode,
+    OpenOptions, OpenVisible, PreviewTabsSettings, SaveIntent, SelectedEntry, SplitDirection,
+    Workspace, WorkspaceSettings, copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
@@ -1385,6 +1387,228 @@ impl ProjectPanel {
                 _subscription: subscription,
             });
         }
+
+        cx.notify();
+    }
+
+    /// Deploys the context menu for a row of the "Open Editors" section. Unlike
+    /// [`Self::deploy_context_menu`], this never touches `self.selection` and
+    /// never activates the row: right-clicking an editor must not change which
+    /// editor is focused.
+    fn deploy_open_editor_context_menu(
+        &mut self,
+        entry: open_editors::OpenEditorEntry,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.workspace.upgrade().and_then(|workspace| {
+            workspace.update(cx, |workspace, cx| {
+                open_editors::open_editor_row_info(workspace, cx, &entry)
+            })
+        }) else {
+            return;
+        };
+
+        let project = self.project.clone();
+        let focus_handle = self.focus_handle.clone();
+        let item_id = entry.item_id;
+        let pane = entry.pane.clone();
+
+        // Resolved up front so the menu handlers only capture owned data.
+        let (has_other_item, has_clean_item, has_unpinned_item) = match pane.upgrade() {
+            Some(pane) => {
+                let pane = pane.read(cx);
+                let mut has_other_item = false;
+                let mut has_clean_item = false;
+                for item in pane.items() {
+                    if item.item_id() != item_id {
+                        has_other_item = true;
+                    }
+                    if !item.is_dirty(cx) {
+                        has_clean_item = true;
+                    }
+                }
+                (has_other_item, has_clean_item, pane.has_unpinned_tabs())
+            }
+            None => (false, false, false),
+        };
+
+        let is_remote = project.read(cx).is_remote();
+        let is_local = {
+            let project = project.read(cx);
+            project.is_local() || project.is_via_wsl_with_host_interop(cx)
+        };
+        let worktree_store = project.read(cx).worktree_store();
+        let absolute_path = info
+            .project_path
+            .as_ref()
+            .and_then(|project_path| worktree_store.read(cx).absolutize(project_path, cx));
+        let relative_path = info.project_path.as_ref().map(|project_path| {
+            project_path
+                .path
+                .as_std_path()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let show_reveal_in_file_manager =
+            is_local && !info.has_deleted_file && absolute_path.is_some();
+        let show_reveal_in_project_panel = !info.has_deleted_file && info.project_path.is_some();
+
+        let pane_for_close_others = pane.clone();
+        let close_others = ContextMenuEntry::new("Close Others")
+            .disabled(!has_other_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_others.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.close_other_items(
+                        &CloseOtherItems {
+                            save_intent: Some(SaveIntent::Close),
+                            close_pinned: false,
+                        },
+                        Some(item_id),
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let pane_for_close_saved = pane.clone();
+        let close_saved = ContextMenuEntry::new("Close Saved")
+            .disabled(!has_clean_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_saved.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.close_clean_items(
+                        &CloseCleanItems {
+                            close_pinned: false,
+                        },
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let pane_for_close_all = pane.clone();
+        let close_all = ContextMenuEntry::new("Close All (Pinned Stay)")
+            .disabled(!has_unpinned_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_all.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.close_all_items(
+                        &CloseAllItems {
+                            save_intent: Some(SaveIntent::Close),
+                            close_pinned: false,
+                        },
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let absolute_path_for_copy = absolute_path.clone();
+        let copy_path = ContextMenuEntry::new("Copy Path")
+            .disabled(absolute_path.is_none())
+            .handler(move |_window, cx| {
+                let Some(path) = &absolute_path_for_copy else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+            });
+
+        let relative_path_for_copy = relative_path.clone();
+        let copy_relative_path = ContextMenuEntry::new("Copy Relative Path")
+            .disabled(relative_path.is_none())
+            .handler(move |_window, cx| {
+                let Some(path) = &relative_path_for_copy else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+            });
+
+        let project_for_file_manager = project.clone();
+        let reveal_in_file_manager = ContextMenuEntry::new(
+            ui::utils::reveal_in_file_manager_label(is_remote),
+        )
+        .handler(move |_window, cx| {
+            let Some(path) = absolute_path.as_ref() else {
+                return;
+            };
+            project_for_file_manager.update(cx, |project, cx| project.reveal_path(path, cx));
+        });
+
+        let project_for_reveal = project.clone();
+        let project_path_for_reveal = info.project_path.clone();
+        let reveal_in_project_panel =
+            ContextMenuEntry::new("Reveal In Project Panel").handler(move |_window, cx| {
+                project_for_reveal.update(cx, |project, cx| {
+                    let entry_id = match project_path_for_reveal.as_ref() {
+                        Some(project_path) => project
+                            .entry_for_path(project_path, cx)
+                            .map(|entry| entry.id),
+                        None => None,
+                    };
+
+                    // Mirror the fallback used by the Reveal In Project Panel
+                    // action: when the entry is gone or lives in a hidden
+                    // worktree we can't reveal it, but we still activate the
+                    // panel so the user lands somewhere sensible.
+                    if let Some(entry_id) = entry_id
+                        && project
+                            .worktree_for_entry(entry_id, cx)
+                            .is_some_and(|worktree| worktree.read(cx).is_visible())
+                    {
+                        cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                        return;
+                    }
+                    cx.emit(project::Event::ActivateProjectPanel);
+                });
+            });
+
+        let context_menu = ContextMenu::build(window, cx, move |menu, _window, _cx| {
+            let mut menu = menu.context(focus_handle);
+            let entry_for_close = entry.clone();
+            menu = menu.entry("Close", None, move |window, cx| {
+                open_editors::close_open_editor(&entry_for_close, window, cx);
+            });
+            menu = menu
+                .item(close_others)
+                .item(close_saved)
+                .item(close_all)
+                .separator()
+                .item(copy_path)
+                .item(copy_relative_path);
+            if show_reveal_in_file_manager {
+                menu = menu.item(reveal_in_file_manager);
+            }
+            if show_reveal_in_project_panel {
+                menu = menu.item(reveal_in_project_panel);
+            }
+            menu
+        });
+
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&context_menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu.take();
+            cx.notify();
+        });
+        self.context_menu = Some(DeployedContextMenu {
+            menu: context_menu,
+            position,
+            anchor: None,
+            _subscription: subscription,
+        });
 
         cx.notify();
     }
@@ -5422,6 +5646,7 @@ impl ProjectPanel {
 
         let entry_for_activate = entry.clone();
         let entry_for_close = entry.clone();
+        let entry_for_context_menu = entry.clone();
 
         div()
             .id(row_id)
@@ -5439,6 +5664,18 @@ impl ProjectPanel {
                     open_editors::activate_open_editor(&entry_for_activate, workspace, window, cx);
                 });
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.deploy_open_editor_context_menu(
+                        entry_for_context_menu.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 ListItem::new(item_id)
                     .spacing(match settings.entry_spacing {
@@ -8524,6 +8761,17 @@ impl Render for ProjectPanel {
                         ))
                     })
                 })
+                .children(self.context_menu.as_ref().map(|context_menu| {
+                    deferred(
+                        anchored()
+                            .position(context_menu.position)
+                            .when_some(context_menu.anchor, |anchored, anchor| {
+                                anchored.anchor(anchor)
+                            })
+                            .child(context_menu.menu.clone()),
+                    )
+                    .with_priority(3)
+                }))
         }
     }
 }

@@ -7,7 +7,7 @@ pub use settings::AlternateScroll;
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
-    TerminalDockPosition, TerminalLineHeight, VenvSettings, WorkingDirectory,
+    TerminalDockPosition, TerminalLineHeight, TerminalTabBarLayout, VenvSettings, WorkingDirectory,
     merge_from::MergeFrom,
 };
 use task::Shell;
@@ -52,6 +52,7 @@ pub struct TerminalSettings {
     pub path_hyperlink_timeout_ms: u64,
     pub show_count_badge: bool,
     pub bell: TerminalBell,
+    pub tab_bar_layout: TerminalTabBarLayout,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -137,6 +138,7 @@ impl settings::Settings for TerminalSettings {
             path_hyperlink_timeout_ms: project_content.path_hyperlink_timeout_ms.unwrap(),
             show_count_badge: user_content.show_count_badge.unwrap(),
             bell: user_content.bell.unwrap(),
+            tab_bar_layout: user_content.tab_bar_layout.unwrap(),
         }
     }
 }
@@ -173,6 +175,23 @@ mod tests {
         LocalSettingsKind, LocalSettingsPath, SettingsLocation, SettingsStore, WorktreeId,
     };
     use util::rel_path::rel_path;
+
+    #[gpui::test]
+    fn test_terminal_tab_bar_layout_default_and_override(cx: &mut gpui::App) {
+        let mut store = SettingsStore::new(cx, &settings::default_settings());
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_layout,
+            TerminalTabBarLayout::Horizontal
+        );
+
+        store
+            .set_user_settings(r#"{"terminal": {"tab_bar_layout": "vertical"}}"#, cx)
+            .expect("user terminal settings must parse");
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_layout,
+            TerminalTabBarLayout::Vertical
+        );
+    }
 
     fn path_regexes<'a>(store: &'a SettingsStore, path: Option<&str>) -> &'a [String] {
         &store

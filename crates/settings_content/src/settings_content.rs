@@ -1,5 +1,6 @@
 mod action;
 mod agent;
+mod dock;
 mod editor;
 mod extension;
 mod fallible_options;
@@ -7,6 +8,7 @@ mod language;
 mod language_model;
 pub mod merge_from;
 mod project;
+mod search_panel;
 mod serde_helper;
 mod terminal;
 mod theme;
@@ -16,6 +18,7 @@ mod workspace;
 pub use action::{ActionName, ActionWithArguments, CommandAliasTarget};
 pub use agent::*;
 use anyhow::Context;
+pub use dock::*;
 pub use editor::*;
 pub use extension::*;
 pub use fallible_options::*;
@@ -23,6 +26,7 @@ pub use language::*;
 pub use language_model::*;
 pub use merge_from::MergeFrom as MergeFromTrait;
 pub use project::*;
+pub use search_panel::*;
 use serde::de::DeserializeOwned;
 pub use serde_helper::{
     serialize_f32_with_two_decimal_places, serialize_optional_f32_with_two_decimal_places,
@@ -477,6 +481,12 @@ pub struct SettingsContent {
 
     pub title_bar: Option<TitleBarSettingsContent>,
 
+    /// Configuration for dock panels (left, right, bottom).
+    pub dock: Option<DockSettingsContent>,
+
+    /// Configuration for the side-panel search view.
+    pub search_panel: Option<SearchPanelSettingsContent>,
+
     /// Whether or not to enable Vim mode.
     ///
     /// Default: false
@@ -580,7 +590,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
-        title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
+        title_bar, dock, search_panel, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
     // A malformed permission policy must not be dropped in favor of default allowances.

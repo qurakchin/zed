@@ -14,16 +14,19 @@ use workspace::{
 };
 
 use crate::{
-    ReplaceAll, ReplaceNext, SearchOption, SearchOptions, SelectNextMatch, SelectPreviousMatch,
-    ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
+    ReplaceAll, ReplaceNext, SearchOption, SearchOptions, SearchPanelSettings, SelectNextMatch,
+    SelectPreviousMatch, ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace,
+    ToggleWholeWord,
     project_search::{
         ActiveSettings, ProjectSearch, ProjectSearchView, ToggleAllSearchResults, ToggleFilters,
         ToggleFocus as ProjectSearchToggleFocus,
     },
     search_bar::{
-        ActionButtonState, input_base_styles, render_local_action_button, render_text_input,
+        ActionButtonState, compact_input_base_styles, input_base_styles, render_compact_text_input,
+        render_local_action_button_with_size, render_text_input,
     },
 };
+use settings::{Settings, SettingsStore};
 
 actions!(
     search_panel,
@@ -80,6 +83,9 @@ impl SearchPanel {
             // navigation has no workspace context.
             search_view.update(cx, |view, cx| {
                 view.added_to_workspace(workspace, window, cx);
+                view.set_in_side_panel(true, window, cx);
+                let panel_settings = *SearchPanelSettings::get_global(cx);
+                view.apply_panel_settings(&panel_settings, cx);
             });
             cx.new(|cx| SearchPanel::new(search_view, cx))
         })
@@ -87,11 +93,20 @@ impl SearchPanel {
 
     fn new(search_view: Entity<ProjectSearchView>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&search_view, |_, _, cx| cx.notify());
+        let settings_subscription = cx.observe_global::<SettingsStore>({
+            let search_view = search_view.clone();
+            move |_, cx| {
+                let panel_settings = *SearchPanelSettings::get_global(cx);
+                search_view.update(cx, |view, cx| {
+                    view.apply_panel_settings(&panel_settings, cx);
+                });
+            }
+        });
         Self {
             search_view,
             position: DockPosition::Left,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, settings_subscription],
         }
     }
 
@@ -295,12 +310,14 @@ impl SearchPanel {
         option: SearchOption,
         active: SearchOptions,
         focus_handle: FocusHandle,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let action = option.to_toggle_action();
         let label = option.label();
         IconButton::new(id, option.icon())
             .shape(IconButtonShape::Square)
+            .when(compact, |this| this.icon_size(IconSize::Small))
             .toggle_state(active.contains(option.as_options()))
             .tooltip(move |_window, cx| Tooltip::for_action_in(label, action, &focus_handle, cx))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -395,6 +412,7 @@ impl Render for SearchPanel {
             key_context.add("in_search_editor");
         }
 
+        let compact_layout = SearchPanelSettings::get_global(cx).compact_layout;
         let border_color = cx.theme().colors().border;
         let error_color = Color::Error.color(cx);
         let query_border = if parts.query_error.is_some() {
@@ -409,13 +427,27 @@ impl Render for SearchPanel {
         };
         let color_override = parts.no_results_error.then_some(Color::Error);
 
-        let query_row = input_base_styles(query_border, |div| div.w_full()).child(
-            div().flex_1().min_w_0().py_1().child(render_text_input(
-                &parts.query_editor,
-                color_override,
-                cx,
-            )),
-        );
+        let query_row = if compact_layout {
+            compact_input_base_styles(query_border, |div| div.w_full()).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py_1()
+                    .child(render_compact_text_input(
+                        &parts.query_editor,
+                        color_override,
+                        cx,
+                    )),
+            )
+        } else {
+            input_base_styles(query_border, |div| div.w_full()).child(
+                div().flex_1().min_w_0().py_1().child(render_text_input(
+                    &parts.query_editor,
+                    color_override,
+                    cx,
+                )),
+            )
+        };
 
         let query_error_line = parts.query_error.clone().map(|error| {
             Label::new(error)
@@ -425,33 +457,69 @@ impl Render for SearchPanel {
         });
 
         let replace_line = parts.replace_enabled.then(|| {
-            input_base_styles(border_color, |div| div.w_full()).child(
-                div().flex_1().min_w_0().py_1().child(render_text_input(
-                    &parts.replacement_editor,
-                    None,
-                    cx,
-                )),
-            )
+            if compact_layout {
+                compact_input_base_styles(border_color, |div| div.w_full()).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .py_1()
+                        .child(render_compact_text_input(
+                            &parts.replacement_editor,
+                            None,
+                            cx,
+                        )),
+                )
+            } else {
+                input_base_styles(border_color, |div| div.w_full()).child(
+                    div().flex_1().min_w_0().py_1().child(render_text_input(
+                        &parts.replacement_editor,
+                        None,
+                        cx,
+                    )),
+                )
+            }
         });
 
         let filter_line = parts.filters_enabled.then(|| {
-            v_flex()
-                .gap_1()
-                .w_full()
-                .child(input_base_styles(filter_border, |div| div.w_full()).child(
+            let included_row = if compact_layout {
+                compact_input_base_styles(filter_border, |div| div.w_full()).child(
+                    div().flex_1().min_w_0().child(render_compact_text_input(
+                        &parts.included_files_editor,
+                        None,
+                        cx,
+                    )),
+                )
+            } else {
+                input_base_styles(filter_border, |div| div.w_full()).child(
                     div().flex_1().min_w_0().child(render_text_input(
                         &parts.included_files_editor,
                         None,
                         cx,
                     )),
-                ))
-                .child(input_base_styles(filter_border, |div| div.w_full()).child(
+                )
+            };
+            let excluded_row = if compact_layout {
+                compact_input_base_styles(filter_border, |div| div.w_full()).child(
+                    div().flex_1().min_w_0().child(render_compact_text_input(
+                        &parts.excluded_files_editor,
+                        None,
+                        cx,
+                    )),
+                )
+            } else {
+                input_base_styles(filter_border, |div| div.w_full()).child(
                     div().flex_1().min_w_0().child(render_text_input(
                         &parts.excluded_files_editor,
                         None,
                         cx,
                     )),
-                ))
+                )
+            };
+            v_flex()
+                .gap_1()
+                .w_full()
+                .child(included_row)
+                .child(excluded_row)
         });
 
         let filter_error_line = parts.filter_error.clone().map(|error| {
@@ -494,6 +562,7 @@ impl Render for SearchPanel {
                 SearchOption::CaseSensitive,
                 parts.search_options,
                 query_focus.clone(),
+                compact_layout,
                 cx,
             ))
             .child(Self::render_option_button(
@@ -501,6 +570,7 @@ impl Render for SearchPanel {
                 SearchOption::WholeWord,
                 parts.search_options,
                 query_focus.clone(),
+                compact_layout,
                 cx,
             ))
             .child(Self::render_option_button(
@@ -508,12 +578,14 @@ impl Render for SearchPanel {
                 SearchOption::Regex,
                 parts.search_options,
                 query_focus.clone(),
+                compact_layout,
                 cx,
             ))
             .child({
                 let focus = query_focus.clone();
                 IconButton::new("search-panel-toggle-filters", IconName::Filter)
                     .shape(IconButtonShape::Square)
+                    .when(compact_layout, |this| this.icon_size(IconSize::Small))
                     .toggle_state(parts.filters_enabled)
                     .tooltip(move |_window, cx| {
                         Tooltip::for_action_in("Toggle Filters", &ToggleFilters, &focus, cx)
@@ -522,23 +594,25 @@ impl Render for SearchPanel {
                         this.toggle_filters(window, cx);
                     }))
             })
-            .child(render_local_action_button(
+            .child(render_local_action_button_with_size(
                 "search-panel-toggle-replace",
                 IconName::Replace,
                 parts.replace_enabled.then_some(ActionButtonState::Toggled),
                 "Toggle Replace",
                 &ToggleReplace,
                 query_focus.clone(),
+                compact_layout,
                 cx,
                 Self::on_toggle_replace,
             ))
-            .child(render_local_action_button(
+            .child(render_local_action_button_with_size(
                 "search-panel-expand-all",
                 expand_icon,
                 None,
                 expand_tooltip,
                 &ToggleAllSearchResults,
                 query_focus.clone(),
+                compact_layout,
                 cx,
                 Self::on_toggle_all_search_results,
             ))
@@ -546,6 +620,7 @@ impl Render for SearchPanel {
                 this.child(
                     IconButton::new("search-panel-opened-only", IconName::FolderSearch)
                         .shape(IconButtonShape::Square)
+                        .when(compact_layout, |this| this.icon_size(IconSize::Small))
                         .toggle_state(parts.included_opened_only)
                         .tooltip(Tooltip::text("Only Search Open Files"))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -559,6 +634,7 @@ impl Render for SearchPanel {
                     SearchOption::IncludeIgnored,
                     parts.search_options,
                     query_focus.clone(),
+                    compact_layout,
                     cx,
                 ))
             });
@@ -570,23 +646,25 @@ impl Render for SearchPanel {
         let nav = h_flex()
             .items_center()
             .gap_0p5()
-            .child(render_local_action_button(
+            .child(render_local_action_button_with_size(
                 "search-panel-prev",
                 IconName::ChevronLeft,
                 nav_disabled.clone(),
                 "Select Previous Match",
                 &SelectPreviousMatch,
                 query_focus.clone(),
+                compact_layout,
                 cx,
                 Self::on_select_prev,
             ))
-            .child(render_local_action_button(
+            .child(render_local_action_button_with_size(
                 "search-panel-next",
                 IconName::ChevronRight,
                 nav_disabled,
                 "Select Next Match",
                 &SelectNextMatch,
                 query_focus.clone(),
+                compact_layout,
                 cx,
                 Self::on_select_next,
             ))
@@ -612,7 +690,7 @@ impl Render for SearchPanel {
                     }),
             )
             .when(parts.replace_enabled, |this| {
-                this.child(render_local_action_button(
+                this.child(render_local_action_button_with_size(
                     "search-panel-replace-next",
                     IconName::ReplaceNext,
                     parts
@@ -621,16 +699,18 @@ impl Render for SearchPanel {
                     "Replace Next Match",
                     &ReplaceNext,
                     replacement_focus.clone(),
+                    compact_layout,
                     cx,
                     Self::on_replace_next,
                 ))
-                .child(render_local_action_button(
+                .child(render_local_action_button_with_size(
                     "search-panel-replace-all",
                     IconName::ReplaceAll,
                     None,
                     "Replace All Matches",
                     &ReplaceAll,
                     replacement_focus.clone(),
+                    compact_layout,
                     cx,
                     Self::on_replace_all,
                 ))
@@ -669,6 +749,7 @@ impl Render for SearchPanel {
                     .w_full()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
+                    .when(compact_layout, |this| this.gap_0p5().p_1())
                     .child(query_row)
                     .children(query_error_line)
                     .children(replace_line)
@@ -690,6 +771,7 @@ impl Render for SearchPanel {
 mod tests {
     use std::time::Duration;
 
+    use editor::SoftWrap;
     use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use project::{FakeFs, Project};
     use serde_json::json;
@@ -1711,6 +1793,291 @@ mod tests {
         assert!(
             second_parts.filters_enabled,
             "a freshly loaded search panel should restore persisted filters"
+        );
+    }
+
+    fn folded_buffer_count(panel: &Entity<SearchPanel>, cx: &mut VisualTestContext) -> usize {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .search_view
+                .read(cx)
+                .results_editor()
+                .read(cx)
+                .folded_buffers(cx)
+                .len()
+        })
+    }
+
+    fn update_search_panel_settings(
+        cx: &mut VisualTestContext,
+        update: impl FnOnce(&mut settings::SearchPanelSettingsContent),
+    ) {
+        cx.cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    update(settings.search_panel.get_or_insert_default());
+                });
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_panel_auto_folds_results_and_toggles_all(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_workspace, panel, _project, mut cx) = init_search_panel(
+            json!({
+                "a.txt": "first ONE line\nsecond ONE line\n",
+                "b.txt": "only ONE here\n"
+            }),
+            cx,
+        )
+        .await;
+        let cx = &mut cx;
+
+        let parts = panel_parts(&panel, cx);
+        parts
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("ONE", window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+
+        assert_eq!(panel_parts(&panel, cx).match_count, 3);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            2,
+            "confirmed side-panel search should collapse every matching file"
+        );
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_all_search_results(window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            0,
+            "toggle-all should expand collapsed search results"
+        );
+
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            2,
+            "a new confirmed search should collapse results again"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_panel_auto_folds_single_file_results(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_workspace, panel, _project, mut cx) =
+            init_search_panel(json!({"a.txt": "ONE\nsecond ONE\nunmatched line\n"}), cx).await;
+        let cx = &mut cx;
+
+        let parts = panel_parts(&panel, cx);
+        parts
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("ONE", window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+
+        assert_eq!(panel_parts(&panel, cx).match_count, 2);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            1,
+            "single-file search results should still collapse"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_panel_auto_fold_respects_settings_and_search_phase(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .editor
+                        .search
+                        .get_or_insert_default()
+                        .search_on_type = Some(true);
+                });
+            });
+        });
+        let (_workspace, panel, _project, mut cx) = init_search_panel(
+            json!({
+                "a.txt": "first ONE line\nsecond ONE line\n",
+                "b.txt": "only one here\n"
+            }),
+            cx,
+        )
+        .await;
+        let cx = &mut cx;
+
+        let parts = panel_parts(&panel, cx);
+        parts
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("ONE", window, cx));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(
+            panel_parts(&panel, cx).match_count,
+            3,
+            "typing should have produced tentative results"
+        );
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            0,
+            "unconfirmed search-on-type results must stay expanded"
+        );
+
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            2,
+            "confirming the search should collapse results"
+        );
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_all_search_results(window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(folded_buffer_count(&panel, cx), 0);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_search_option(SearchOptions::CASE_SENSITIVE, window, cx);
+        });
+        finish_search(cx);
+        assert_eq!(
+            panel_parts(&panel, cx).match_count,
+            2,
+            "changing options should refresh the existing query"
+        );
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            0,
+            "refreshing an existing query must not collapse results again"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_panel_auto_fold_disabled_and_suppressed_for_replace(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .search_panel
+                        .get_or_insert_default()
+                        .collapse_results_by_default = Some(false);
+                    settings.workspace.autosave = Some(settings::AutosaveSetting::OnFocusChange);
+                });
+            });
+        });
+        let (_workspace, panel, _project, mut cx) =
+            init_search_panel(json!({"a.txt": "ONE\nONE\n"}), cx).await;
+        let cx = &mut cx;
+
+        let parts = panel_parts(&panel, cx);
+        parts
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("ONE", window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            0,
+            "collapse_results_by_default = false should keep results expanded"
+        );
+
+        update_search_panel_settings(cx, |settings| {
+            settings.collapse_results_by_default = Some(true);
+        });
+
+        panel.update_in(cx, |panel, window, cx| panel.toggle_replace(window, cx));
+        cx.run_until_parked();
+        panel_parts(&panel, cx)
+            .replacement_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("TWO", window, cx));
+        panel_parts(&panel, cx)
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("ONE", window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.replace_all(window, cx));
+        finish_search(cx);
+        assert_eq!(
+            panel_parts(&panel, cx).match_count,
+            2,
+            "replace-all should search the stale query before replacing"
+        );
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            0,
+            "a search started by replace-all should not auto-collapse"
+        );
+
+        panel_parts(&panel, cx)
+            .query_editor
+            .update_in(cx, |editor, window, cx| editor.set_text("TWO", window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.confirm(window, cx));
+        finish_search(cx);
+        assert_eq!(
+            folded_buffer_count(&panel, cx),
+            1,
+            "a later confirmed search should auto-collapse again"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_panel_settings_apply_to_results_editor_and_hot_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.soft_wrap =
+                        Some(settings::SoftWrap::EditorWidth);
+                });
+            });
+        });
+        let (_workspace, panel, _project, mut cx) =
+            init_search_panel(json!({"a.txt": "ONE\n"}), cx).await;
+        let cx = &mut cx;
+
+        let results_editor = panel.read_with(cx, |panel, cx| {
+            panel.search_view.read(cx).results_editor().clone()
+        });
+        let results_mode = |cx: &mut VisualTestContext| {
+            results_editor.read_with(cx, |editor, cx| {
+                (editor.soft_wrap_mode(cx), editor.line_numbers_enabled(cx))
+            })
+        };
+
+        assert_eq!(
+            results_mode(cx),
+            (SoftWrap::None, false),
+            "compact results default to no wrapping and hidden line numbers"
+        );
+
+        update_search_panel_settings(cx, |settings| {
+            settings.compact_results = Some(false);
+            settings.show_result_line_numbers = Some(true);
+        });
+        assert_eq!(
+            results_mode(cx),
+            (SoftWrap::EditorWidth, true),
+            "disabling compact results should restore wrapping and show line numbers"
+        );
+
+        update_search_panel_settings(cx, |settings| {
+            settings.compact_results = Some(true);
+            settings.show_result_line_numbers = Some(false);
+        });
+        assert_eq!(
+            results_mode(cx),
+            (SoftWrap::None, false),
+            "re-enabling compact results should reapply compact styling"
         );
     }
 }

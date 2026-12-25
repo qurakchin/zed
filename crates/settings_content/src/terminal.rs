@@ -236,6 +236,10 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: "off"
     pub bell: Option<TerminalBell>,
+    /// The layout of the terminal panel's tab bar.
+    ///
+    /// Default: "horizontal"
+    pub tab_bar_layout: Option<TerminalTabBarLayout>,
 }
 
 crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
@@ -245,7 +249,7 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
         cursor_shape, blinking, alternate_scroll, option_as_meta, copy_on_select,
         keep_selection_on_copy, open_links_in_mouse_mode, button, dock, starts_open, flexible,
         default_width, default_height, max_scroll_history_lines, scroll_multiplier, toolbar,
-        scrollbar, minimum_contrast, show_count_badge, bell,
+        scrollbar, minimum_contrast, show_count_badge, bell, tab_bar_layout,
     },
     defaults: {},
 });
@@ -486,6 +490,30 @@ pub enum TerminalBell {
     Off,
 }
 
+/// The orientation of the terminal panel's tab bar.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTabBarLayout {
+    /// Tabs are laid out in a horizontal strip.
+    #[default]
+    Horizontal,
+    /// Tabs are laid out in a vertical bar along the left side of the terminal panel.
+    Vertical,
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
 )]
@@ -628,7 +656,35 @@ pub enum ActivateScript {
 mod test {
     use serde_json::json;
 
-    use crate::{PathHyperlinkRegexes, ProjectSettingsContent, Shell, merge_from::MergeFrom};
+    use crate::{
+        PathHyperlinkRegexes, ProjectSettingsContent, Shell, TerminalSettingsContent,
+        TerminalTabBarLayout, merge_from::MergeFrom,
+    };
+
+    #[test]
+    fn test_terminal_tab_bar_layout() {
+        assert_eq!(
+            TerminalTabBarLayout::default(),
+            TerminalTabBarLayout::Horizontal
+        );
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarLayout::Horizontal).unwrap(),
+            json!("horizontal")
+        );
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarLayout::Vertical).unwrap(),
+            json!("vertical")
+        );
+        assert_eq!(
+            serde_json::from_value::<TerminalTabBarLayout>(json!("vertical")).unwrap(),
+            TerminalTabBarLayout::Vertical
+        );
+        assert!(serde_json::from_value::<TerminalTabBarLayout>(json!("diagonal")).is_err());
+
+        let content: TerminalSettingsContent =
+            serde_json::from_value(json!({"tab_bar_layout": "vertical"})).unwrap();
+        assert_eq!(content.tab_bar_layout, Some(TerminalTabBarLayout::Vertical));
+    }
 
     #[test]
     fn test_path_hyperlink_regexes_preserve_entry_forms() -> anyhow::Result<()> {

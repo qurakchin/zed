@@ -1,8 +1,9 @@
 use crate::{
     BufferSearchBar, EXCLUDE_PLACEHOLDER, FocusSearch, HighlightKey, INCLUDE_PLACEHOLDER,
     NextHistoryQuery, PreviousHistoryQuery, REPLACE_PLACEHOLDER, ReplaceAll, ReplaceNext,
-    SearchOption, SearchOptions, SearchSource, SelectNextMatch, SelectPreviousMatch,
-    ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
+    SearchOption, SearchOptions, SearchPanelSettings, SearchSource, SelectNextMatch,
+    SelectPreviousMatch, ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace,
+    ToggleWholeWord,
     buffer_search::Deploy,
     search_bar::{
         ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
@@ -24,11 +25,11 @@ use futures::{StreamExt, stream::FuturesOrdered};
 use gpui::{
     Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EntityId, EventEmitter,
     FocusHandle, Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext,
-    ParentElement, Point, Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal,
-    WeakEntity, Window, actions, div,
+    ParentElement, Point, Render, SharedString, Styled, Subscription, Task, TaskExt,
+    TextStyleRefinement, UpdateGlobal, WeakEntity, Window, actions, div, relative, rems,
 };
 use itertools::Itertools;
-use language::{Buffer, Language};
+use language::{Buffer, Language, language_settings::SoftWrap};
 use menu::Confirm;
 use multi_buffer;
 use project::{
@@ -262,6 +263,7 @@ pub struct ProjectSearch {
     pub(crate) active_query: Option<SearchQuery>,
     last_search_query_text: Option<String>,
     pub search_id: usize,
+    last_search_mode: SearchMode,
     search_state: SearchState,
     phase: SearchPhase,
     reuses_excerpts: bool,
@@ -274,8 +276,9 @@ pub struct ProjectSearch {
     _workspace_subscription: Option<Subscription>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SearchMode {
+    #[default]
     Manual,
     OnType,
     Refresh,
@@ -372,6 +375,9 @@ pub struct ProjectSearchView {
     panels_with_errors: HashMap<InputPanel, String>,
     active_match_index: Option<usize>,
     search_id: usize,
+    in_side_panel: bool,
+    last_handled_search_id: Option<usize>,
+    suppress_auto_fold_search_id: Option<usize>,
     included_files_editor: Entity<Editor>,
     excluded_files_editor: Entity<Editor>,
     filters_enabled: bool,
@@ -438,6 +444,7 @@ impl ProjectSearch {
             active_query: None,
             last_search_query_text: None,
             search_id: 0,
+            last_search_mode: SearchMode::Manual,
             search_state: SearchState::Idle,
             phase: SearchPhase::Idle,
             reuses_excerpts: false,
@@ -468,6 +475,7 @@ impl ProjectSearch {
                 active_query: self.active_query.clone(),
                 last_search_query_text: self.last_search_query_text.clone(),
                 search_id: self.search_id,
+                last_search_mode: self.last_search_mode,
                 search_state: if self.pending_search.is_some() {
                     SearchState::Idle
                 } else {
@@ -582,6 +590,7 @@ impl ProjectSearch {
             .update(cx, |project, cx| project.search(query.clone(), cx));
         self.last_search_query_text = Some(query.as_str().to_string());
         self.search_id += 1;
+        self.last_search_mode = mode;
         self.active_query = Some(query);
         match mode {
             SearchMode::Manual => {
@@ -1059,12 +1068,21 @@ fn render_landing_action_button<A: Action>(
     icon: IconName,
     action: &'static A,
     focus_handle: FocusHandle,
+    compact: bool,
     cx: &Context<ProjectSearchView>,
     handler: fn(&mut ProjectSearchView, &A, &mut Window, &mut Context<ProjectSearchView>),
 ) -> impl IntoElement {
+    let icon_size = if compact {
+        IconSize::XSmall
+    } else {
+        IconSize::Small
+    };
     Button::new(id, label)
-        .start_icon(Icon::new(icon).size(IconSize::Small))
-        .key_binding(KeyBinding::for_action_in(action, &focus_handle, cx))
+        .when(compact, |this| this.label_size(LabelSize::Small))
+        .start_icon(Icon::new(icon).size(icon_size))
+        .when(!compact, |this| {
+            this.key_binding(KeyBinding::for_action_in(action, &focus_handle, cx))
+        })
         .on_click({
             let focus_handle = focus_handle.clone();
             cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1089,6 +1107,8 @@ impl Render for ProjectSearchView {
                 .child(self.results_editor.clone())
         } else {
             let model = self.entity.read(cx);
+            let compact_landing =
+                self.in_side_panel && SearchPanelSettings::get_global(cx).compact_layout;
 
             let heading_text = match model.search_state {
                 SearchState::Running { .. } if model.search_state.no_results_so_far() => {
@@ -1106,12 +1126,20 @@ impl Render for ProjectSearchView {
                 _ => "Search All Files",
             };
 
-            let heading_text = div()
-                .justify_center()
-                .child(Label::new(heading_text).size(LabelSize::Large));
+            let heading_text =
+                div()
+                    .justify_center()
+                    .child(Label::new(heading_text).size(if compact_landing {
+                        LabelSize::Default
+                    } else {
+                        LabelSize::Large
+                    }));
 
             let page_content: Option<AnyElement> = match model.search_state {
-                SearchState::Idle => Some(self.landing_text_minor(cx).into_any_element()),
+                SearchState::Idle => Some(
+                    self.landing_text_minor(compact_landing, cx)
+                        .into_any_element(),
+                ),
                 _ if model.search_state.no_results_so_far() => Some(
                     Label::new("No results found in this project for the provided query")
                         .size(LabelSize::Small)
@@ -1610,11 +1638,13 @@ impl ProjectSearchView {
             return;
         }
         self.pending_replace_next = false;
+        self.last_handled_search_id = Some(self.entity.read(cx).search_id);
         if let Some(last_search_query_text) = &self.entity.read(cx).last_search_query_text
             && self.query_editor.read(cx).text(cx) != *last_search_query_text
         {
             // search query has changed, restart search and bail
             self.search(SearchMode::Manual, cx);
+            self.suppress_auto_fold_search_id = Some(self.entity.read(cx).search_id);
             return;
         }
         if self.entity.read(cx).match_ranges.is_empty() {
@@ -1654,10 +1684,12 @@ impl ProjectSearchView {
             self.entity.read(cx).last_search_query_text.as_deref() != Some(query_text.as_str());
         if query_is_stale {
             self.search(SearchMode::Manual, cx);
+            self.suppress_auto_fold_search_id = Some(self.entity.read(cx).search_id);
             self.pending_replace_all = self.entity.read(cx).pending_search.is_some();
             return;
         }
         self.pending_replace_all = false;
+        self.last_handled_search_id = Some(self.entity.read(cx).search_id);
         if self.active_match_index.is_none() {
             return;
         }
@@ -1708,6 +1740,55 @@ impl ProjectSearchView {
             }
         });
         cx.notify();
+    }
+
+    pub(crate) fn set_in_side_panel(
+        &mut self,
+        in_side_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_side_panel = in_side_panel;
+        if in_side_panel {
+            // A freshly built view may attach to an entity that already holds
+            // completed results; evaluate the default collapsed state once.
+            self.entity_changed(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_panel_settings(
+        &mut self,
+        settings: &SearchPanelSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if settings.compact_results {
+            self.results_editor.update(cx, |editor, cx| {
+                editor.set_text_style_refinement(TextStyleRefinement {
+                    font_size: Some(rems(0.75).into()),
+                    line_height: Some(relative(1.2)),
+                    ..Default::default()
+                });
+                editor.set_soft_wrap_mode_override(Some(SoftWrap::None), cx);
+            });
+        } else {
+            self.results_editor.update(cx, |editor, cx| {
+                editor.clear_text_style_refinement(cx);
+                editor.set_soft_wrap_mode_override(None, cx);
+            });
+        }
+        self.results_editor.update(cx, |editor, cx| {
+            editor.set_show_line_numbers_override(Some(settings.show_result_line_numbers), cx);
+        });
+        cx.notify();
+    }
+
+    fn fold_search_results(&mut self, cx: &mut Context<Self>) {
+        self.results_editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let buffer_ids = snapshot.all_buffer_ids().collect::<Vec<_>>();
+            editor.fold_buffers(buffer_ids, cx);
+        });
     }
 
     pub fn new(
@@ -1910,6 +1991,9 @@ impl ProjectSearchView {
             focus_handle,
             replacement_editor,
             search_id: entity.read(cx).search_id,
+            in_side_panel: false,
+            last_handled_search_id: None,
+            suppress_auto_fold_search_id: None,
             entity,
             query_editor,
             results_editor,
@@ -2655,11 +2739,21 @@ impl ProjectSearchView {
     fn entity_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.entity.read(cx);
         let phase = model.phase;
+        let last_search_mode = model.last_search_mode;
         let concluded_no_results = model.search_state.no_results_so_far();
         let search_pending = model.pending_search.is_some();
         let results_stale = search_pending && !model.results_refreshed;
         let preserve_view = phase == SearchPhase::Typing || results_stale;
         let match_ranges = model.match_ranges.clone();
+        let completed_with_results = matches!(
+            model.search_state,
+            SearchState::Completed(SearchCompletion::Results { .. })
+        );
+        let completed_no_results = matches!(
+            model.search_state,
+            SearchState::Completed(SearchCompletion::NoResults)
+        );
+        let search_idle = matches!(model.search_state, SearchState::Idle);
         self.sync_search_results_status(cx);
 
         if phase == SearchPhase::Typing
@@ -2714,6 +2808,27 @@ impl ProjectSearchView {
                         self.focus_results_editor(window, cx);
                     }
                 }
+            }
+        }
+
+        if self.in_side_panel {
+            let fold_eligible = SearchPanelSettings::get_global(cx).collapse_results_by_default
+                && phase == SearchPhase::Confirmed
+                && last_search_mode != SearchMode::Refresh
+                && !self.pending_replace_all
+                && !self.pending_replace_next;
+            let search_id = self.entity.read(cx).search_id;
+            if self.suppress_auto_fold_search_id == Some(search_id) {
+                self.suppress_auto_fold_search_id = None;
+                self.last_handled_search_id = Some(search_id);
+            } else if fold_eligible
+                && completed_with_results
+                && self.last_handled_search_id != Some(search_id)
+            {
+                self.fold_search_results(cx);
+                self.last_handled_search_id = Some(search_id);
+            } else if completed_no_results || search_idle {
+                self.last_handled_search_id = Some(search_id);
             }
         }
 
@@ -2778,7 +2893,7 @@ impl ProjectSearchView {
         self.active_match_index.is_some()
     }
 
-    fn landing_text_minor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn landing_text_minor(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
         v_flex()
             .gap_1()
@@ -2797,6 +2912,7 @@ impl ProjectSearchView {
                 IconName::Filter,
                 &ToggleFilters,
                 focus_handle.clone(),
+                compact,
                 cx,
                 Self::toggle_filters_ui,
             ))
@@ -2806,6 +2922,7 @@ impl ProjectSearchView {
                 IconName::Replace,
                 &ToggleReplace,
                 focus_handle.clone(),
+                compact,
                 cx,
                 Self::toggle_replace,
             ))
@@ -2815,6 +2932,7 @@ impl ProjectSearchView {
                 IconName::Regex,
                 &ToggleRegex,
                 focus_handle.clone(),
+                compact,
                 cx,
                 |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::REGEX, cx),
             ))
@@ -2824,6 +2942,7 @@ impl ProjectSearchView {
                 IconName::CaseSensitive,
                 &ToggleCaseSensitive,
                 focus_handle.clone(),
+                compact,
                 cx,
                 |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::CASE_SENSITIVE, cx),
             ))
@@ -2833,6 +2952,7 @@ impl ProjectSearchView {
                 IconName::WholeWord,
                 &ToggleWholeWord,
                 focus_handle,
+                compact,
                 cx,
                 |this, _, _, cx| this.toggle_search_option_ui(SearchOptions::WHOLE_WORD, cx),
             ))

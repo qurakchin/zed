@@ -643,6 +643,12 @@
     "show_user_menu": true,
     // Whether to show the sign in button in the titlebar.
     "show_sign_in": true,
+    // Whether to show the sidebar toggle button in the titlebar.
+    "show_sidebar_toggle": true,
+    // Whether to show the right dock toggle button in the titlebar.
+    "show_right_dock_toggle": true,
+    // Whether to show the bottom dock toggle button in the titlebar.
+    "show_bottom_dock_toggle": true,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
     // Whether to open the menus in the titlebar on hover.
@@ -2357,6 +2363,8 @@
     "show_count_badge": false,
     // Whether to invoke the OS-specific alert sound when the terminal bell (BEL character) is printed.
     "bell": "off",
+    // The layout of the terminal panel's tab bar: "horizontal" | "vertical".
+    "tab_bar_layout": "horizontal",
   },
   "code_actions_on_format": {},
   // Settings related to running tasks.
@@ -3105,5 +3113,25 @@
     "performance_profiler": {
       "enabled": false,
     },
+  },
+  // Dock-related settings.
+  "dock": {
+    // Where to show the left dock's panel buttons: "status_bar" | "dock_header".
+    "left_panel_buttons": "status_bar",
+    // Where to show the bottom dock's panel buttons: "status_bar" | "dock_header".
+    "bottom_panel_buttons": "status_bar",
+    // Where to show the right dock's panel buttons: "status_bar" | "dock_header".
+    "right_panel_buttons": "status_bar",
+  },
+  // Side-panel search settings.
+  "search_panel": {
+    // Use a compact layout for the search panel's header and controls.
+    "compact_layout": true,
+    // Use compact text styling and no soft-wrapping for search results.
+    "compact_results": true,
+    // Whether to show line numbers in search results.
+    "show_result_line_numbers": false,
+    // Collapse search results by default once a search completes.
+    "collapse_results_by_default": true,
   },
 }

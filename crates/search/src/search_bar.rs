@@ -1,6 +1,7 @@
 use editor::{Editor, EditorElement, EditorStyle, MultiBufferOffset, ToOffset};
 use gpui::{
-    Action, App, ClickEvent, Context, Entity, FocusHandle, Hsla, IntoElement, TextStyle, Window,
+    AbsoluteLength, Action, App, ClickEvent, Context, DefiniteLength, Entity, FocusHandle, Hsla,
+    IntoElement, TextStyle, Window,
 };
 use settings::Settings;
 use theme_settings::ThemeSettings;
@@ -50,11 +51,36 @@ pub(super) fn render_local_action_button<T: 'static, A: Action>(
     cx: &Context<T>,
     handler: fn(&mut T, &A, &mut Window, &mut Context<T>),
 ) -> impl IntoElement {
+    render_local_action_button_with_size(
+        id_prefix,
+        icon,
+        button_state,
+        tooltip,
+        action,
+        focus_handle,
+        false,
+        cx,
+        handler,
+    )
+}
+
+pub(super) fn render_local_action_button_with_size<T: 'static, A: Action>(
+    id_prefix: &'static str,
+    icon: ui::IconName,
+    button_state: Option<ActionButtonState>,
+    tooltip: &'static str,
+    action: &'static A,
+    focus_handle: FocusHandle,
+    compact: bool,
+    cx: &Context<T>,
+    handler: fn(&mut T, &A, &mut Window, &mut Context<T>),
+) -> impl IntoElement {
     IconButton::new(
         SharedString::from(format!("{id_prefix}-{}", action.name())),
         icon,
     )
     .shape(IconButtonShape::Square)
+    .when(compact, |this| this.icon_size(IconSize::Small))
     .on_click(cx.listener({
         let focus_handle = focus_handle.clone();
         move |this, _: &ClickEvent, window, cx| {
@@ -76,6 +102,17 @@ pub(crate) fn input_base_styles(border_color: Hsla, map: impl FnOnce(Div) -> Div
         .min_h_8()
         .pl_2()
         .pr_1()
+        .border_1()
+        .border_color(border_color)
+        .rounded_md()
+}
+
+pub(crate) fn compact_input_base_styles(border_color: Hsla, map: impl FnOnce(Div) -> Div) -> Div {
+    h_flex()
+        .map(map)
+        .min_w_8()
+        .min_h_6()
+        .px_1()
         .border_1()
         .border_color(border_color)
         .rounded_md()
@@ -102,6 +139,36 @@ pub(crate) fn render_text_input(
     color_override: Option<Color>,
     app: &App,
 ) -> impl IntoElement {
+    render_text_input_with_metrics(
+        editor,
+        color_override,
+        app,
+        rems(0.875).into(),
+        relative(1.3),
+    )
+}
+
+pub(crate) fn render_compact_text_input(
+    editor: &Entity<Editor>,
+    color_override: Option<Color>,
+    app: &App,
+) -> impl IntoElement {
+    render_text_input_with_metrics(
+        editor,
+        color_override,
+        app,
+        rems(0.75).into(),
+        relative(1.2),
+    )
+}
+
+fn render_text_input_with_metrics(
+    editor: &Entity<Editor>,
+    color_override: Option<Color>,
+    app: &App,
+    font_size: AbsoluteLength,
+    line_height: DefiniteLength,
+) -> impl IntoElement {
     let (color, use_syntax) = if editor.read(app).read_only(app) {
         (app.theme().colors().text_disabled, false)
     } else {
@@ -117,9 +184,9 @@ pub(crate) fn render_text_input(
         font_family: settings.buffer_font.family.clone(),
         font_features: settings.buffer_font.features.clone(),
         font_fallbacks: settings.buffer_font.fallbacks.clone(),
-        font_size: rems(0.875).into(),
+        font_size,
         font_weight: settings.buffer_font.weight,
-        line_height: relative(1.3),
+        line_height,
         ..TextStyle::default()
     };
 

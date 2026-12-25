@@ -29,6 +29,29 @@ impl Editor {
         self.text_style_refinement = Some(style);
     }
 
+    pub fn clear_text_style_refinement(&mut self, cx: &mut Context<Self>) {
+        self.text_style_refinement = None;
+        cx.notify();
+    }
+
+    pub fn set_soft_wrap_mode_override(
+        &mut self,
+        mode: Option<language_settings::SoftWrap>,
+        cx: &mut Context<Self>,
+    ) {
+        self.soft_wrap_mode_override = mode;
+        cx.notify();
+    }
+
+    pub fn set_show_line_numbers_override(
+        &mut self,
+        show_line_numbers: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_line_numbers = show_line_numbers;
+        cx.notify();
+    }
+
     /// called by the Element so we know what style we were most recently rendered with.
     pub fn set_style(&mut self, style: EditorStyle, window: &mut Window, cx: &mut Context<Self>) {
         // We intentionally do not inform the display map about the minimap style

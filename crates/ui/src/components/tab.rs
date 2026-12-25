@@ -29,12 +29,23 @@ pub enum TabCloseSide {
     End,
 }
 
+/// The orientation of a [`Tab`] within its tab bar.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum TabOrientation {
+    /// The tab is laid out horizontally.
+    #[default]
+    Horizontal,
+    /// The tab fills the width of a vertical tab bar.
+    Vertical,
+}
+
 #[derive(IntoElement, RegisterComponent)]
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
     position: TabPosition,
     close_side: TabCloseSide,
+    orientation: TabOrientation,
     start_slot: Option<AnyElement>,
     end_slot: Option<AnyElement>,
     children: SmallVec<[AnyElement; 2]>,
@@ -50,6 +61,7 @@ impl Tab {
             selected: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
+            orientation: TabOrientation::Horizontal,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
@@ -58,6 +70,11 @@ impl Tab {
 
     pub fn position(mut self, position: TabPosition) -> Self {
         self.position = position;
+        self
+    }
+
+    pub fn orientation(mut self, orientation: TabOrientation) -> Self {
+        self.orientation = orientation;
         self
     }
 
@@ -141,42 +158,59 @@ impl RenderOnce for Tab {
             }
         };
 
-        self.div
-            .h(Tab::container_height(cx))
-            .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
-            .map(|this| match self.position {
-                TabPosition::First => {
-                    if self.selected {
-                        this.pl_px().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().pr_px().border_b_1()
+        let content = h_flex()
+            .group("")
+            .relative()
+            .h(Tab::content_height(cx))
+            .px(DynamicSpacing::Base04.px(cx))
+            .gap(DynamicSpacing::Base04.rems(cx))
+            .text_color(text_color)
+            .child(start_slot)
+            .children(self.children)
+            .child(end_slot);
+
+        match self.orientation {
+            TabOrientation::Horizontal => self
+                .div
+                .h(Tab::container_height(cx))
+                .bg(tab_bg)
+                .border_color(cx.theme().colors().border)
+                .map(|this| match self.position {
+                    TabPosition::First => {
+                        if self.selected {
+                            this.pl_px().border_r_1().pb_px()
+                        } else {
+                            this.pl_px().pr_px().border_b_1()
+                        }
                     }
-                }
-                TabPosition::Last => {
-                    if self.selected {
-                        this.border_l_1().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().border_b_1().border_r_1()
+                    TabPosition::Last => {
+                        if self.selected {
+                            this.border_l_1().border_r_1().pb_px()
+                        } else {
+                            this.pl_px().border_b_1().border_r_1()
+                        }
                     }
-                }
-                TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
-                TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
-                TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
-            })
-            .cursor_pointer()
-            .child(
-                h_flex()
-                    .group("")
-                    .relative()
-                    .h(Tab::content_height(cx))
-                    .px(DynamicSpacing::Base04.px(cx))
-                    .gap(DynamicSpacing::Base04.rems(cx))
-                    .text_color(text_color)
-                    .child(start_slot)
-                    .children(self.children)
-                    .child(end_slot),
-            )
+                    TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
+                    TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
+                    TabPosition::Middle(Ordering::Greater) => {
+                        this.border_r_1().pl_px().border_b_1()
+                    }
+                })
+                .cursor_pointer()
+                .child(content),
+            TabOrientation::Vertical => self
+                .div
+                .w_full()
+                .h(Tab::container_height(cx))
+                .flex_none()
+                .overflow_hidden()
+                .bg(tab_bg)
+                .border_color(cx.theme().colors().border)
+                .border_b_1()
+                .when(self.selected, |this| this.border_l_2())
+                .cursor_pointer()
+                .child(content.min_w_0().w_full()),
+        }
     }
 }
 
@@ -226,6 +260,23 @@ impl Component for Tab {
                         Tab::new("last")
                             .position(TabPosition::Last)
                             .child("Last Tab")
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Vertical",
+                        v_flex()
+                            .w(px(180.))
+                            .children([
+                                Tab::new("vertical_first")
+                                    .orientation(TabOrientation::Vertical)
+                                    .child("Vertical Tab")
+                                    .into_any_element(),
+                                Tab::new("vertical_selected")
+                                    .orientation(TabOrientation::Vertical)
+                                    .toggle_state(true)
+                                    .child("Selected Vertical Tab")
+                                    .into_any_element(),
+                            ])
                             .into_any_element(),
                     ),
                 ],

@@ -3919,6 +3919,104 @@ fn search_and_files_page() -> SettingsPage {
         ]
     }
 
+    fn search_panel_section() -> [SettingsPageItem; 5] {
+        [
+            SettingsPageItem::SectionHeader("Search Panel"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Compact Layout",
+                description: "Use a compact layout for the search panel's header and controls.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.compact_layout"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .compact_layout
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .compact_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Compact Results",
+                description: "Use compact text styling and no soft-wrapping for search results.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.compact_results"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .compact_results
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .compact_results = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Result Line Numbers",
+                description: "Whether to show line numbers in search results.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.show_result_line_numbers"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .show_result_line_numbers
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .show_result_line_numbers = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Collapse Results by Default",
+                description: "Collapse search results by default once a search completes.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.collapse_results_by_default"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .collapse_results_by_default
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .collapse_results_by_default = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn command_palette_section() -> [SettingsPageItem; 2] {
         [
             SettingsPageItem::SectionHeader("Command Palette"),
@@ -4163,6 +4261,7 @@ fn search_and_files_page() -> SettingsPage {
         title: "Search & Files",
         items: concat_sections![
             search_section(),
+            search_panel_section(),
             command_palette_section(),
             file_finder_section(),
             file_scan_section(),
@@ -4423,7 +4522,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 13] {
+    fn title_bar_section() -> [SettingsPageItem; 16] {
         [
             SettingsPageItem::SectionHeader("Title Bar"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -4569,6 +4668,75 @@ fn window_and_layout_page() -> SettingsPage {
                             .title_bar
                             .get_or_insert_default()
                             .show_sign_in = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Sidebar Toggle",
+                description: "Show the sidebar toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_sidebar_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_sidebar_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_sidebar_toggle = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Right Dock Toggle",
+                description: "Show the right dock toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_right_dock_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_right_dock_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_right_dock_toggle = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Bottom Dock Toggle",
+                description: "Show the bottom dock toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_bottom_dock_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_bottom_dock_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_bottom_dock_toggle = value;
                     },
                 }),
                 metadata: None,
@@ -5153,7 +5321,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn layout_section() -> [SettingsPageItem; 6] {
+    fn layout_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("Layout"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5165,6 +5333,67 @@ fn window_and_layout_page() -> SettingsPage {
                     pick: |settings_content| settings_content.workspace.bottom_dock_layout.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.workspace.bottom_dock_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Left Dock Panel Buttons",
+                description: "Where to show the left dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.left_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content.dock.as_ref()?.left_panel_buttons.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .left_panel_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Bottom Dock Panel Buttons",
+                description: "Where to show the bottom dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.bottom_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content
+                            .dock
+                            .as_ref()?
+                            .bottom_panel_buttons
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .bottom_panel_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Right Dock Panel Buttons",
+                description: "Where to show the right dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.right_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content.dock.as_ref()?.right_panel_buttons.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .right_panel_buttons = value;
                     },
                 }),
                 metadata: None,
@@ -6250,7 +6479,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn terminal_panel_section() -> [SettingsPageItem; 5] {
+    fn terminal_panel_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("Terminal Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -6318,6 +6547,25 @@ fn panels_page() -> SettingsPage {
                             .terminal
                             .get_or_insert_default()
                             .show_count_badge = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tab Bar Layout",
+                description: "The layout of the terminal panel's tab bar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tab_bar_layout"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.tab_bar_layout.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tab_bar_layout = value;
                     },
                 }),
                 metadata: None,

@@ -13,6 +13,7 @@ pub use zed_actions::search::{
     FocusSearch, SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive, ToggleIncludeIgnored,
 };
 
+pub use search_panel_settings::SearchPanelSettings;
 pub use search_status_button::SEARCH_ICON;
 
 use crate::project_search::ProjectSearchBar;
@@ -21,6 +22,7 @@ pub mod buffer_search;
 pub mod project_search;
 pub(crate) mod search_bar;
 pub mod search_panel;
+pub mod search_panel_settings;
 pub mod search_status_button;
 pub mod text_finder;
 

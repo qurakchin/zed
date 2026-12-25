@@ -12,24 +12,25 @@ use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
     Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Subscription, Task,
-    TaskExt, WeakEntity, Window, actions,
+    FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled,
+    Subscription, Task, TaskExt, WeakEntity, Window, actions,
 };
 use itertools::Itertools;
 use project::{Fs, Project};
 
-use settings::{Settings, TerminalDockPosition};
+use settings::{DockPanelButtonPosition, Settings, TerminalDockPosition, TerminalTabBarLayout};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
 use tasks_ui::SpawnTaskMenu;
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
-    ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
-    SplitButton, SplitButtonStyle, Toggleable, Tooltip, prelude::*,
+    ButtonLike, Clickable, CommonAnimationExt, ContextMenu, Divider, DividerColor, FluentBuilder,
+    PopoverMenu, SplitButton, SplitButtonStyle, TabBar, TabOrientation, TabPosition, Toggleable,
+    Tooltip, prelude::*,
 };
 use util::{ResultExt, TryFutureExt, defer};
 use workspace::{
     ActivateNextPane, ActivatePane, ActivatePaneDown, ActivatePaneLeft, ActivatePaneRight,
-    ActivatePaneUp, ActivatePreviousPane, DraggedTab, ItemId, MoveItemToPane,
+    ActivatePaneUp, ActivatePreviousPane, DockSettings, DraggedTab, ItemId, MoveItemToPane,
     MoveItemToPaneInDirection, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, Pane,
     PaneGroup, SplitDirection, SplitDown, SplitLeft, SplitMode, SplitRight, SplitUp, SwapPaneDown,
     SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleZoom, Workspace,
@@ -127,6 +128,8 @@ pub struct TerminalPanel {
     assistant_enabled: bool,
     active: bool,
     spawn_task_menu: Entity<SpawnTaskMenu>,
+    tabs_scroll_handle: ScrollHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl TerminalPanel {
@@ -135,7 +138,7 @@ impl TerminalPanel {
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
         let spawn_task_menu = cx.new(|cx| SpawnTaskMenu::new(workspace.weak_handle(), window, cx));
-        let terminal_panel = Self {
+        let mut terminal_panel = Self {
             center,
             active_pane: pane,
             focus_handle: cx.focus_handle(),
@@ -149,137 +152,305 @@ impl TerminalPanel {
             assistant_enabled: false,
             active: false,
             spawn_task_menu,
+            tabs_scroll_handle: ScrollHandle::new(),
+            _subscriptions: Vec::new(),
         };
-        terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
+        terminal_panel._subscriptions =
+            vec![cx.observe_global_in::<settings::SettingsStore>(window, {
+                move |_terminal_panel, _window, cx| {
+                    // `position` only consults settings, so a settings change (dock
+                    // button placement, `terminal.dock`, or `terminal.tab_bar_layout`)
+                    // can move the unified tab bar between the dock header and the
+                    // panel body, or switch it between horizontal and vertical.
+                    cx.notify();
+                }
+            })];
         terminal_panel
+    }
+
+    /// Whether the unified tab bar is hosted in the bottom dock header.
+    ///
+    /// The tab bar moves into the header only when the terminal sits in the
+    /// bottom dock with dock-header panel buttons, uses horizontal tabs, and is
+    /// not zoomed. Otherwise it stays in the panel body.
+    fn host_in_dock_header(&self, window: &Window, cx: &App) -> bool {
+        self.position(window, cx) == DockPosition::Bottom
+            && DockSettings::get_global(cx).bottom_panel_buttons
+                == DockPanelButtonPosition::DockHeader
+            && TerminalSettings::get_global(cx).tab_bar_layout == TerminalTabBarLayout::Horizontal
+            && !self.active_pane.read(cx).is_zoomed()
     }
 
     pub fn set_assistant_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.assistant_enabled = enabled;
-        for pane in self.center.panes() {
-            self.apply_tab_bar_buttons(pane, cx);
-        }
+        cx.notify();
     }
 
-    pub(crate) fn apply_tab_bar_buttons(
-        &self,
-        terminal_pane: &Entity<Pane>,
-        cx: &mut Context<Self>,
-    ) {
-        let assistant_enabled = self.assistant_enabled;
+    fn render_tab_bar_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !workspace::TabBarSettings::get_global(cx).show_tab_bar_buttons {
+            return None;
+        }
+
+        let active_pane = self.active_pane.clone();
+        let split_context = active_pane
+            .read(cx)
+            .active_item()
+            .and_then(|item| item.downcast::<TerminalView>())
+            .map(|terminal_view| terminal_view.read(cx).focus_handle.clone());
+        let split_item_context_menu_handle =
+            active_pane.read(cx).split_item_context_menu_handle.clone();
+        let zoomed = active_pane.read(cx).is_zoomed();
         let spawn_task_menu = self.spawn_task_menu.clone();
-        terminal_pane.update(cx, |pane, cx| {
-            pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
-                let split_context = pane
-                    .active_item()
-                    .and_then(|item| item.downcast::<TerminalView>())
-                    .map(|terminal_view| terminal_view.read(cx).focus_handle.clone());
-                let has_focused_rename_editor = pane
-                    .active_item()
-                    .and_then(|item| item.downcast::<TerminalView>())
-                    .is_some_and(|view| view.read(cx).rename_editor_is_focused(window, cx));
-                // The spawn task popover renders inside this pane's subtree, so while
-                // it holds focus `pane.has_focus` remains true for the pane that
-                // opened it (and only that pane). Checking the shared menu entity
-                // here would leak the buttons onto every other unfocused pane.
-                if !pane.has_focus(window, cx)
-                    && !pane.context_menu_focused(window, cx)
-                    && !has_focused_rename_editor
-                {
-                    return (None, None);
-                }
-                let spawn_task_menu = spawn_task_menu.clone();
-                let right_children = h_flex()
-                    .gap(DynamicSpacing::Base02.rems(cx))
-                    .child(
-                        SplitButton::new(
-                            IconButton::new("new-terminal", IconName::Plus)
-                                .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text("New Terminal"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        workspace::NewTerminal::default().boxed_clone(),
-                                        cx,
-                                    );
-                                }),
-                            div()
-                                .debug_selector(|| "spawn-task".into())
-                                .child(
-                                    PopoverMenu::new("terminal-tab-bar-spawn-task-menu")
-                                        .trigger_with_tooltip(
-                                            IconButton::new("spawn-task", IconName::ChevronDown)
-                                                .icon_size(IconSize::Small),
-                                            Tooltip::text("Spawn Task"),
-                                        )
-                                        .anchor(Anchor::TopRight)
-                                        // `Pane::new_item_context_menu_handle` is a
-                                        // `PopoverMenuHandle<ContextMenu>` and cannot be
-                                        // reused for this menu type; the popover keeps
-                                        // the pane's focus handle focused while open.
-                                        .menu(move |window, cx| {
-                                            spawn_task_menu.update(cx, |menu, cx| {
-                                                menu.refresh(window, cx);
-                                            });
-                                            let menu = spawn_task_menu.clone();
-                                            Some(cx.new(|cx| SpawnTaskMenuHost::new(menu, cx)))
-                                        }),
-                                )
-                                .into_any_element(),
-                        )
-                        .style(SplitButtonStyle::Transparent),
-                    )
-                    .when(assistant_enabled, |this| {
-                        this.when_some(split_context.clone(), |this, focus_handle| {
-                            this.child(InlineAssistTabBarButton { focus_handle })
-                        })
-                    })
-                    .child(
-                        PopoverMenu::new("terminal-pane-tab-bar-split")
-                            .trigger_with_tooltip(
-                                IconButton::new("terminal-pane-split", IconName::Split)
-                                    .icon_size(IconSize::Small),
-                                Tooltip::text("Split Pane"),
-                            )
-                            .anchor(Anchor::TopRight)
-                            .with_handle(pane.split_item_context_menu_handle.clone())
-                            .menu({
-                                move |window, cx| {
-                                    ContextMenu::build(window, cx, |menu, _, _| {
-                                        menu.when_some(
-                                            split_context.clone(),
-                                            |menu, split_context| menu.context(split_context),
-                                        )
-                                        .action("Split Right", SplitRight::default().boxed_clone())
-                                        .action("Split Left", SplitLeft::default().boxed_clone())
-                                        .action("Split Up", SplitUp::default().boxed_clone())
-                                        .action("Split Down", SplitDown::default().boxed_clone())
-                                    })
-                                    .into()
-                                }
-                            }),
-                    )
-                    .child({
-                        let zoomed = pane.is_zoomed();
-                        IconButton::new("toggle_zoom", IconName::Maximize)
+        let assistant_enabled = self.assistant_enabled;
+
+        Some(
+            h_flex()
+                .gap(DynamicSpacing::Base02.rems(cx))
+                .child(
+                    SplitButton::new(
+                        IconButton::new("new-terminal", IconName::Plus)
                             .icon_size(IconSize::Small)
-                            .toggle_state(zoomed)
-                            .selected_icon(IconName::Minimize)
-                            .on_click(cx.listener(|pane, _, window, cx| {
-                                pane.toggle_zoom(&workspace::ToggleZoom, window, cx);
-                            }))
-                            .tooltip(move |_window, cx| {
-                                Tooltip::for_action(
-                                    if zoomed { "Zoom Out" } else { "Zoom In" },
-                                    &ToggleZoom,
+                            .tooltip(Tooltip::text("New Terminal"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    workspace::NewTerminal::default().boxed_clone(),
                                     cx,
-                                )
-                            })
+                                );
+                            }),
+                        div()
+                            .debug_selector(|| "spawn-task".into())
+                            .child(
+                                PopoverMenu::new("terminal-tab-bar-spawn-task-menu")
+                                    .trigger_with_tooltip(
+                                        IconButton::new("spawn-task", IconName::ChevronDown)
+                                            .icon_size(IconSize::Small),
+                                        Tooltip::text("Spawn Task"),
+                                    )
+                                    .anchor(Anchor::TopRight)
+                                    .menu(move |window, cx| {
+                                        spawn_task_menu.update(cx, |menu, cx| {
+                                            menu.refresh(window, cx);
+                                        });
+                                        let menu = spawn_task_menu.clone();
+                                        Some(cx.new(|cx| SpawnTaskMenuHost::new(menu, cx)))
+                                    }),
+                            )
+                            .into_any_element(),
+                    )
+                    .style(SplitButtonStyle::Transparent),
+                )
+                .when(assistant_enabled, |this| {
+                    this.when_some(split_context.clone(), |this, focus_handle| {
+                        this.child(InlineAssistTabBarButton { focus_handle })
                     })
-                    .into_any_element()
-                    .into();
-                (None, right_children)
+                })
+                .child(
+                    PopoverMenu::new("terminal-pane-tab-bar-split")
+                        .trigger_with_tooltip(
+                            IconButton::new("terminal-pane-split", IconName::Split)
+                                .icon_size(IconSize::Small),
+                            Tooltip::text("Split Pane"),
+                        )
+                        .anchor(Anchor::TopRight)
+                        .with_handle(split_item_context_menu_handle)
+                        .menu(move |window, cx| {
+                            ContextMenu::build(window, cx, |menu, _, _| {
+                                menu.when_some(split_context.clone(), |menu, split_context| {
+                                    menu.context(split_context)
+                                })
+                                .action("Split Right", SplitRight::default().boxed_clone())
+                                .action("Split Left", SplitLeft::default().boxed_clone())
+                                .action("Split Up", SplitUp::default().boxed_clone())
+                                .action("Split Down", SplitDown::default().boxed_clone())
+                            })
+                            .into()
+                        }),
+                )
+                .child(
+                    IconButton::new("toggle_zoom", IconName::Maximize)
+                        .icon_size(IconSize::Small)
+                        .toggle_state(zoomed)
+                        .selected_icon(IconName::Minimize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let pane = this.active_pane.clone();
+                            pane.update(cx, |pane, cx| {
+                                pane.toggle_zoom(&workspace::ToggleZoom, window, cx);
+                            });
+                        }))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action(
+                                if zoomed { "Zoom Out" } else { "Zoom In" },
+                                &ToggleZoom,
+                                cx,
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_unified_tab_bar(
+        &mut self,
+        orientation: TerminalTabBarLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let panes: Vec<Entity<Pane>> = self
+            .center
+            .panes()
+            .into_iter()
+            .cloned()
+            .filter(|pane| pane.read(cx).items_len() > 0)
+            .collect();
+        if panes.is_empty() {
+            return None;
+        }
+
+        let (active_pane_id, active_global_ix) = if self.active_pane.read(cx).items_len() > 0 {
+            (
+                self.active_pane.entity_id(),
+                self.active_pane.read(cx).active_item_index(),
+            )
+        } else {
+            // The active pane is empty while the unified strip lives in another
+            // (non-empty) pane. Keep exactly one active tab in the strip so the
+            // per-pane active tabs can't all highlight at once.
+            let fallback_pane = &panes[0];
+            (
+                fallback_pane.entity_id(),
+                fallback_pane.read(cx).active_item_index(),
+            )
+        };
+        let global_active = Some((active_pane_id, active_global_ix));
+        let active_group_ix = panes
+            .iter()
+            .position(|pane| pane.entity_id() == active_pane_id);
+        let tab_orientation = match orientation {
+            TerminalTabBarLayout::Horizontal => TabOrientation::Horizontal,
+            TerminalTabBarLayout::Vertical => TabOrientation::Vertical,
+        };
+
+        let total_tabs: usize = panes.iter().map(|pane| pane.read(cx).items_len()).sum();
+        let mut global_tab_ix = 0;
+        let mut children = Vec::new();
+        for (group_ix, pane) in panes.iter().enumerate() {
+            if group_ix > 0 {
+                children.push(match orientation {
+                    TerminalTabBarLayout::Horizontal => Divider::vertical()
+                        .color(DividerColor::Border)
+                        .into_any_element(),
+                    TerminalTabBarLayout::Vertical => div()
+                        .w_full()
+                        .flex_none()
+                        .h(px(1.))
+                        .bg(cx.theme().colors().border)
+                        .into_any_element(),
+                });
+            }
+            let pane = pane.clone();
+            let items_len = pane.read(cx).items_len();
+            let pane_active_ix = pane.read(cx).active_item_index();
+            let group_ordering = match active_group_ix {
+                Some(active_group) if group_ix < active_group => std::cmp::Ordering::Less,
+                Some(active_group) if group_ix > active_group => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            };
+            for ix in 0..items_len {
+                let ordering = if active_group_ix == Some(group_ix) {
+                    ix.cmp(&pane_active_ix)
+                } else if group_ordering == std::cmp::Ordering::Equal {
+                    std::cmp::Ordering::Less
+                } else {
+                    group_ordering
+                };
+                // Position is computed over the whole strip (not per pane group):
+                // only the very first/last tab of the strip gets the outer
+                // borderless edge; group boundaries stay regular middle tabs so
+                // no pane group ends up with a dangling `Last` border.
+                let strip_position = if global_tab_ix == 0 {
+                    TabPosition::First
+                } else if global_tab_ix + 1 == total_tabs {
+                    TabPosition::Last
+                } else {
+                    TabPosition::Middle(ordering)
+                };
+                global_tab_ix += 1;
+                let tab = pane.update(cx, |pane, cx| {
+                    pane.render_tab_for_external_strip(
+                        ix,
+                        tab_orientation,
+                        global_active,
+                        strip_position,
+                        window,
+                        cx,
+                    )
+                });
+                children.push(tab);
+            }
+            let drop_target = pane.update(cx, |pane, cx| {
+                pane.render_external_strip_drop_target(tab_orientation, cx)
             });
-        });
+            children.push(drop_target);
+        }
+
+        let buttons = self.render_tab_bar_buttons(cx);
+        match orientation {
+            TerminalTabBarLayout::Horizontal => {
+                let tab_bar = TabBar::new("terminal-tab-bar")
+                    .track_scroll(&self.tabs_scroll_handle)
+                    .children(children);
+                let tab_bar = match buttons {
+                    Some(buttons) => tab_bar.end_child(buttons),
+                    None => tab_bar,
+                };
+                Some(
+                    div()
+                        .debug_selector(|| "terminal-unified-tab-bar".into())
+                        .flex()
+                        .w_full()
+                        .flex_none()
+                        .child(tab_bar)
+                        .into_any_element(),
+                )
+            }
+            TerminalTabBarLayout::Vertical => {
+                let mut tab_bar = v_flex()
+                    .id("terminal-vertical-tab-bar")
+                    .debug_selector(|| "terminal-unified-tab-bar".into())
+                    .flex_none()
+                    .w(px(180.))
+                    .h_full()
+                    .bg(cx.theme().colors().tab_bar_background)
+                    .border_r_1()
+                    .border_color(cx.theme().colors().border);
+                if let Some(buttons) = buttons {
+                    tab_bar = tab_bar.child(
+                        h_flex()
+                            .flex_none()
+                            .w_full()
+                            .px_1()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border)
+                            .child(buttons),
+                    );
+                }
+                Some(
+                    tab_bar
+                        .child(
+                            v_flex()
+                                .id("terminal-vertical-tabs")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.tabs_scroll_handle)
+                                .children(children),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
     }
 
     fn serialization_key(workspace: &Workspace) -> Option<String> {
@@ -481,6 +652,34 @@ impl TerminalPanel {
         Ok(restored)
     }
 
+    /// Keep the active tab visible in the unified strip.
+    ///
+    /// The strip renders children in pane-group order (group divider, tabs and
+    /// an end drop target per non-empty pane), so translate the active
+    /// pane/item into that child index before scrolling.
+    fn scroll_active_tab_into_view(&mut self, cx: &App) {
+        let active_pane_id = self.active_pane.entity_id();
+        let active_ix = self.active_pane.read(cx).active_item_index();
+        let mut child_ix = 0;
+        let mut rendered_group_ix = 0;
+        for pane in self.center.panes() {
+            let items_len = pane.read(cx).items_len();
+            if items_len == 0 {
+                continue;
+            }
+            if rendered_group_ix > 0 {
+                child_ix += 1;
+            }
+            if pane.entity_id() == active_pane_id {
+                self.tabs_scroll_handle
+                    .scroll_to_item(child_ix + active_ix.min(items_len.saturating_sub(1)));
+                return;
+            }
+            child_ix += items_len + 1;
+            rendered_group_ix += 1;
+        }
+    }
+
     fn handle_pane_event(
         &mut self,
         pane: &Entity<Pane>,
@@ -489,7 +688,10 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         match event {
-            pane::Event::ActivateItem { .. } => self.serialize(cx),
+            pane::Event::ActivateItem { .. } => {
+                self.serialize(cx);
+                self.scroll_active_tab_into_view(cx);
+            }
             pane::Event::RemovedItem { item } => {
                 // The workspace only emits item events for its center panes, so
                 // forward them for the terminal panel's panes too, letting
@@ -516,6 +718,7 @@ impl TerminalPanel {
                 {
                     focus_on_pane.focus_handle(cx).focus(window, cx);
                 }
+                cx.notify();
             }
             pane::Event::ZoomIn => {
                 for pane in self.center.panes() {
@@ -560,6 +763,7 @@ impl TerminalPanel {
                                 .update_in(cx, |panel, window, cx| {
                                     panel.center.split(&pane, &new_pane, direction);
                                     window.focus(&new_pane.focus_handle(cx), cx);
+                                    cx.notify();
                                 })
                                 .ok();
                         })
@@ -584,6 +788,7 @@ impl TerminalPanel {
                         });
                         self.center.split(&pane, &new_pane, direction);
                         window.focus(&new_pane.focus_handle(cx), cx);
+                        cx.notify();
                     }
                 };
             }
@@ -654,7 +859,7 @@ impl TerminalPanel {
                 .log_err()?;
 
             panel
-                .update_in(cx, move |terminal_panel, window, cx| {
+                .update_in(cx, move |_terminal_panel, window, cx| {
                     let terminal_view = Box::new(cx.new(|cx| {
                         TerminalView::new(
                             terminal.clone(),
@@ -666,7 +871,6 @@ impl TerminalPanel {
                         )
                     }));
                     let pane = new_terminal_pane(weak_workspace, project, is_zoomed, window, cx);
-                    terminal_panel.apply_tab_bar_buttons(&pane, cx);
                     pane.update(cx, |pane, cx| {
                         pane.add_item(terminal_view, true, true, None, window, cx);
                     });
@@ -1395,7 +1599,7 @@ pub fn new_terminal_pane(
         );
         pane.set_zoomed(zoomed, cx);
         pane.display_nav_history_buttons(None);
-        pane.set_should_display_tab_bar(|_, _| true);
+        pane.set_should_display_tab_bar(|_, _| false);
         pane.set_zoom_out_on_close(false);
 
         let split_closure_terminal_panel = terminal_panel.downgrade();
@@ -1572,27 +1776,71 @@ impl Render for TerminalPanel {
                 )
                 .child(Label::new(label).color(Color::Muted))
         });
+        let tab_bar_layout = TerminalSettings::get_global(cx).tab_bar_layout;
+        let unified_tab_bar = if !no_items_in_panes && !self.host_in_dock_header(window, cx) {
+            self.render_unified_tab_bar(tab_bar_layout, window, cx)
+        } else {
+            None
+        };
         self.workspace
             .update(cx, |workspace, cx| {
+                let follower_states = HashMap::default();
+                let weak_workspace = workspace.weak_handle();
+                let render_context = workspace::PaneRenderContext {
+                    follower_states: &follower_states,
+                    active_call: workspace.active_call(),
+                    active_pane: &self.active_pane,
+                    app_state: workspace.app_state(),
+                    project: workspace.project(),
+                    workspace: &weak_workspace,
+                };
+                let center = self
+                    .center
+                    .render(workspace.zoomed_item(), None, &render_context, window, cx)
+                    .into_any_element();
+                let content = match tab_bar_layout {
+                    TerminalTabBarLayout::Horizontal => v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .when_some(unified_tab_bar, |this, tab_bar| this.child(tab_bar))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .relative()
+                                .child(center)
+                                .when_some(restoring_placeholder, |this, placeholder| {
+                                    this.child(placeholder)
+                                }),
+                        )
+                        .into_any_element(),
+                    TerminalTabBarLayout::Vertical => h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .when_some(unified_tab_bar, |this, tab_bar| this.child(tab_bar))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .relative()
+                                .child(center)
+                                .when_some(restoring_placeholder, |this, placeholder| {
+                                    this.child(placeholder)
+                                }),
+                        )
+                        .into_any_element(),
+                };
                 registrar
                     .track_focus(&self.focus_handle)
                     .size_full()
                     .relative()
-                    .child(self.center.render(
-                        workspace.zoomed_item(),
-                        None,
-                        &workspace::PaneRenderContext {
-                            follower_states: &HashMap::default(),
-                            active_call: workspace.active_call(),
-                            active_pane: &self.active_pane,
-                            app_state: workspace.app_state(),
-                            project: workspace.project(),
-                            workspace: &workspace.weak_handle(),
-                        },
-                        window,
-                        cx,
-                    ))
-                    .children(restoring_placeholder)
+                    .flex_col()
+                    .child(content)
             })
             .ok()
             .map(|div| {
@@ -1664,6 +1912,7 @@ impl Render for TerminalPanel {
                                             );
                                             let new_pane = new_pane.read(cx);
                                             window.focus(&new_pane.focus_handle(cx), cx);
+                                            cx.notify();
                                         },
                                     );
                                 }
@@ -1801,7 +2050,7 @@ impl Panel for TerminalPanel {
         self.active_pane.read(cx).is_zoomed()
     }
 
-    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
         for pane in self.center.panes() {
             pane.update(cx, |pane, cx| {
                 pane.set_zoomed(zoomed, cx);
@@ -1874,6 +2123,17 @@ impl Panel for TerminalPanel {
 
     fn pane(&self) -> Option<Entity<Pane>> {
         Some(self.active_pane.clone())
+    }
+
+    fn render_dock_header_tab_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.host_in_dock_header(window, cx) {
+            return None;
+        }
+        self.render_unified_tab_bar(TerminalTabBarLayout::Horizontal, window, cx)
     }
 
     fn activation_priority(&self) -> u32 {
@@ -2016,6 +2276,112 @@ mod tests {
         assert_eq!(
             item_count, 5,
             "Terminal panel should bypass max_tabs limit and have all 5 terminals"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_unified_tab_bar_host_in_dock_header(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    cx.new(|cx| TerminalPanel::new(workspace, window, cx))
+                })
+            })
+            .unwrap();
+
+        let is_promoted = |cx: &mut TestAppContext| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    terminal_panel.read_with(cx, |panel, cx| panel.host_in_dock_header(window, cx))
+                })
+                .unwrap()
+        };
+        assert!(
+            !is_promoted(cx),
+            "tab bar should stay in the panel with the default status bar placement"
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(settings::DockPanelButtonPosition::DockHeader);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            is_promoted(cx),
+            "tab bar should move into the dock header when buttons live there"
+        );
+
+        cx.update(|cx| {
+            terminal_panel.update(cx, |panel, cx| {
+                panel
+                    .active_pane
+                    .update(cx, |pane, cx| pane.set_zoomed(true, cx));
+            });
+        });
+        assert!(
+            !is_promoted(cx),
+            "a zoomed terminal pane should keep the tab bar inside its own body"
+        );
+        cx.update(|cx| {
+            terminal_panel.update(cx, |panel, cx| {
+                panel
+                    .active_pane
+                    .update(cx, |pane, cx| pane.set_zoomed(false, cx));
+            });
+        });
+        assert!(
+            is_promoted(cx),
+            "unzooming the terminal pane should restore the dock header tab bar"
+        );
+
+        for dock_position in [TerminalDockPosition::Left, TerminalDockPosition::Right] {
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.terminal.get_or_insert_default().dock = Some(dock_position);
+                });
+            });
+            cx.run_until_parked();
+            assert!(
+                !is_promoted(cx),
+                "terminal panel docked at {dock_position:?} should not host its tab bar in the bottom dock header"
+            );
+        }
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.terminal.get_or_insert_default().dock = Some(TerminalDockPosition::Bottom);
+                settings.terminal.get_or_insert_default().tab_bar_layout =
+                    Some(settings::TerminalTabBarLayout::Vertical);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            !is_promoted(cx),
+            "vertical tab bar should stay in the panel body, not the dock header"
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.terminal.get_or_insert_default().tab_bar_layout =
+                    Some(settings::TerminalTabBarLayout::Horizontal);
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(settings::DockPanelButtonPosition::StatusBar);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            !is_promoted(cx),
+            "tab bar should return to the panel when buttons move back to the status bar"
         );
     }
 
@@ -3790,7 +4156,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_tab_bar_spawn_task_menu_only_renders_buttons_for_focused_pane(
+    async fn test_tab_bar_spawn_task_menu_uses_unified_strip_for_split_panes(
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
@@ -3811,7 +4177,7 @@ mod tests {
 
         let second_pane = terminal_panel
             .update_in(cx, |panel, window, cx| {
-                panel.new_pane_with_active_terminal(false, window, cx)
+                panel.new_pane_with_active_terminal(true, window, cx)
             })
             .await
             .expect("failed to create second terminal pane");
@@ -3842,10 +4208,217 @@ mod tests {
         let half_width = cx.update(|window, _| window.viewport_size().width / 2.0);
         let new_terminal_bounds = cx
             .debug_bounds("ICON-Plus")
-            .expect("the focused pane should keep rendering its tab bar buttons");
+            .expect("the unified tab bar should keep rendering its buttons");
         assert!(
-            new_terminal_bounds.center().x < half_width,
-            "while the spawn task menu is open only the pane that opened it may render tab bar buttons"
+            new_terminal_bounds.center().x > half_width,
+            "split terminal panes share one unified tab bar whose buttons sit at its trailing edge"
+        );
+        assert!(
+            cx.debug_bounds("terminal-unified-tab-bar").is_some(),
+            "split terminal panes should render one unified tab bar"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_vertical_tab_bar_layout(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, _workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+
+        let horizontal_bounds = cx
+            .debug_bounds("terminal-unified-tab-bar")
+            .expect("unified tab bar should render in horizontal mode");
+        assert!(
+            horizontal_bounds.size.width > px(360.),
+            "horizontal tab bar should span the panel width, got {:?}",
+            horizontal_bounds
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.terminal.get_or_insert_default().tab_bar_layout =
+                    Some(settings::TerminalTabBarLayout::Vertical);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        let vertical_bounds = cx
+            .debug_bounds("terminal-unified-tab-bar")
+            .expect("unified tab bar should render in vertical mode");
+        assert!(
+            vertical_bounds.size.width >= px(179.) && vertical_bounds.size.width <= px(181.),
+            "vertical tab bar should be 180px wide, got {:?}",
+            vertical_bounds
+        );
+        assert!(
+            vertical_bounds.size.height > horizontal_bounds.size.height,
+            "vertical tab bar should span the panel height ({:?}) instead of one horizontal row ({:?})",
+            vertical_bounds,
+            horizontal_bounds
+        );
+
+        let plus = cx
+            .debug_bounds("ICON-Plus")
+            .expect("buttons should render at the top of the vertical tab bar");
+        assert!(
+            plus.top() >= vertical_bounds.top() && plus.center().y < vertical_bounds.center().y,
+            "buttons should sit in the top row of the vertical tab bar: button {:?}, bar {:?}",
+            plus,
+            vertical_bounds
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.terminal.get_or_insert_default().tab_bar_layout =
+                    Some(settings::TerminalTabBarLayout::Horizontal);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let restored_bounds = cx
+            .debug_bounds("terminal-unified-tab-bar")
+            .expect("unified tab bar should render after returning to horizontal mode");
+        assert!(
+            restored_bounds.size.width > px(360.)
+                && restored_bounds.size.height == horizontal_bounds.size.height,
+            "tab bar should return to its horizontal geometry, got {:?}",
+            restored_bounds
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dock_header_placement_hides_status_bar_icon(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("ICON-TerminalAlt").is_some(),
+            "terminal icon should render in the status bar with the default placement"
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(settings::DockPanelButtonPosition::DockHeader);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        if !workspace.read_with(cx, |workspace, cx| {
+            workspace.bottom_dock().read(cx).is_open()
+        }) {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.toggle_dock(DockPosition::Bottom, window, cx);
+            });
+            cx.run_until_parked();
+            draw(cx);
+        }
+        assert!(
+            cx.debug_bounds("ICON-TerminalAlt").is_some(),
+            "terminal icon should render in the dock header while the dock is open"
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("ICON-TerminalAlt").is_none(),
+            "status bar must not render the terminal icon with dock header placement, even while the dock is closed"
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("ICON-TerminalAlt").is_some(),
+            "reopening the dock should restore its header panel button"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_unified_tab_bar_hides_buttons_when_disabled(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel, _workspace) =
+            init_workspace_with_panel_and_files(json!({ "main.rs": "" }), path!("/project"), cx)
+                .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("Failed to create panel terminal");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("ICON-Plus").is_some(),
+            "unified tab bar buttons should render by default"
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .tab_bar
+                    .get_or_insert_default()
+                    .show_tab_bar_buttons = Some(false);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("ICON-Plus").is_none(),
+            "show_tab_bar_buttons=false should hide the whole unified button group"
+        );
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .tab_bar
+                    .get_or_insert_default()
+                    .show_tab_bar_buttons = Some(true);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("ICON-Plus").is_some(),
+            "enabling show_tab_bar_buttons should restore the unified buttons"
         );
     }
 

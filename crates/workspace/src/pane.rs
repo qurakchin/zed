@@ -20,10 +20,10 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
-    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
-    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
-    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    prelude::*,
+    DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
+    FocusOutEvent, Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point,
+    PromptLevel, Render, ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle,
+    Window, actions, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabPosition,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabOrientation,
+    TabPosition, Tooltip, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -452,6 +452,13 @@ pub struct Pane {
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
+}
+
+#[derive(Copy, Clone)]
+struct ExternalTabStripConfig {
+    orientation: TabOrientation,
+    global_active: Option<(EntityId, usize)>,
+    strip_position: TabPosition,
 }
 
 pub struct ActivationHistoryEntry {
@@ -2782,7 +2789,7 @@ impl Pane {
         self.pinned_tab_count > ix
     }
 
-    fn has_unpinned_tabs(&self) -> bool {
+    pub fn has_unpinned_tabs(&self) -> bool {
         self.pinned_tab_count < self.items.len()
     }
 
@@ -2857,7 +2864,125 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
-        let is_active = ix == self.active_item_index;
+        self.render_tab_inner(ix, item, detail, focus_handle, None, window, cx)
+    }
+
+    /// Renders one of this pane's tabs for a tab strip owned by another view.
+    ///
+    /// Unlike [`Self::render_tab`], active state, emphasis and tab borders are
+    /// derived from the whole strip: `global_active` names the single active
+    /// `(pane, tab)` pair, and `strip_position` places the tab within its pane
+    /// group in the expanded strip.
+    pub fn render_tab_for_external_strip(
+        &mut self,
+        ix: usize,
+        orientation: TabOrientation,
+        global_active: Option<(EntityId, usize)>,
+        strip_position: TabPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let detail = tab_details(&self.items, window, cx)
+            .get(ix)
+            .copied()
+            .unwrap_or(0);
+        let focus_handle = self.focus_handle.clone();
+        self.render_tab_inner(
+            ix,
+            &**item,
+            detail,
+            &focus_handle,
+            Some(ExternalTabStripConfig {
+                orientation,
+                global_active,
+                strip_position,
+            }),
+            window,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// Renders the append drop target for a pane group's tabs in an external strip.
+    pub fn render_external_strip_drop_target(
+        &self,
+        orientation: TabOrientation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target_ix = self.items.len();
+        let target = div()
+            .id(("external-tab-bar-drop-target", cx.entity().entity_id()))
+            .debug_selector(|| "external-tab-bar-drop-target".into())
+            .drag_over::<DraggedTab>(|bar, _, _, cx| {
+                bar.bg(cx.theme().colors().drop_target_background)
+            })
+            .drag_over::<DraggedSelection>(|bar, _, _, cx| {
+                bar.bg(cx.theme().colors().drop_target_background)
+            })
+            .on_drop(
+                cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
+                    this.drag_split_direction = None;
+                    this.handle_tab_drop(dragged_tab, target_ix, false, window, cx)
+                }),
+            )
+            .on_drop(
+                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                    this.drag_split_direction = None;
+                    this.handle_dragged_selection_drop(selection, Some(target_ix), window, cx)
+                }),
+            )
+            .on_drop(cx.listener(move |this, paths, window, cx| {
+                this.drag_split_direction = None;
+                this.handle_external_paths_drop(paths, window, cx)
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    window.dispatch_action(this.double_click_dispatch_action.boxed_clone(), cx);
+                }
+            }))
+            // HACK: This empty child is currently necessary to force the drop target
+            // to appear despite us setting a min width/height above.
+            .child("");
+
+        match orientation {
+            TabOrientation::Horizontal => target
+                .min_w_6()
+                .h(Tab::container_height(cx))
+                .flex_grow_1()
+                .into_any_element(),
+            TabOrientation::Vertical => target
+                .w_full()
+                .h(Tab::container_height(cx))
+                .flex_none()
+                .into_any_element(),
+        }
+    }
+
+    fn render_tab_inner(
+        &self,
+        ix: usize,
+        item: &dyn ItemHandle,
+        detail: usize,
+        focus_handle: &FocusHandle,
+        external: Option<ExternalTabStripConfig>,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> impl IntoElement + use<> {
+        let orientation = external
+            .map(|config| config.orientation)
+            .unwrap_or(TabOrientation::Horizontal);
+        let is_active = match external {
+            Some(config) => match config.global_active {
+                Some((active_pane, active_ix)) => {
+                    cx.entity().entity_id() == active_pane && ix == active_ix
+                }
+                None => ix == self.active_item_index,
+            },
+            None => ix == self.active_item_index,
+        };
         let is_preview = self
             .preview_item_id
             .map(|id| id == item.item_id())
@@ -2868,7 +2993,7 @@ impl Pane {
                 detail: Some(detail),
                 selected: is_active,
                 preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
+                deemphasized: external.is_none() && !self.has_focus(window, cx),
                 max_title_len: None,
                 truncate_title_middle: false,
             },
@@ -2919,14 +3044,38 @@ impl Pane {
 
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
-        let tab = Tab::new(ix)
-            .position(if is_first_item {
-                TabPosition::First
-            } else if is_last_item {
-                TabPosition::Last
-            } else {
-                TabPosition::Middle(position_relative_to_active_item)
-            })
+        let default_position = if is_first_item {
+            TabPosition::First
+        } else if is_last_item {
+            TabPosition::Last
+        } else {
+            TabPosition::Middle(position_relative_to_active_item)
+        };
+        let position = external
+            .map(|config| config.strip_position)
+            .unwrap_or(default_position);
+        let pane_entity_id = cx.entity().entity_id();
+        let tab_id: ElementId = if external.is_some() {
+            (
+                ElementId::from(("external-pane-tab", pane_entity_id)),
+                ix.to_string(),
+            )
+                .into()
+        } else {
+            ix.into()
+        };
+        let content_id: ElementId = if external.is_some() {
+            (
+                ElementId::from(("external-pane-tab-content", pane_entity_id)),
+                ix.to_string(),
+            )
+                .into()
+        } else {
+            ("pane-tab-content", ix).into()
+        };
+        let tab = Tab::new(tab_id.clone())
+            .orientation(orientation)
+            .position(position)
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
@@ -2950,7 +3099,19 @@ impl Pane {
                             return;
                         }
                     }
-                    pane.activate_item(ix, true, true, window, cx)
+                    if let Some(config) = external
+                        && pane.zoomed
+                        && config
+                            .global_active
+                            .is_some_and(|(active_pane, _)| active_pane != cx.entity().entity_id())
+                    {
+                        cx.emit(Event::ZoomOut);
+                    }
+                    pane.activate_item(ix, true, true, window, cx);
+                    if external.is_some() {
+                        let focus_handle = pane.focus_handle(cx);
+                        window.focus(&focus_handle, cx);
+                    }
                 }
             }))
             .on_aux_click(
@@ -2980,10 +3141,26 @@ impl Pane {
                     .border_color(cx.theme().colors().drop_target_border)
                     .border_0();
 
-                if ix < dragged_tab.ix {
-                    styled_tab = styled_tab.border_l_2();
-                } else if ix > dragged_tab.ix {
-                    styled_tab = styled_tab.border_r_2();
+                // `dragged_tab.ix` is an index in the source pane; it is only
+                // comparable with this tab's index when the drag started in this
+                // same pane. Cross-pane drags keep just the drop background.
+                if dragged_tab.pane.entity_id() == pane_entity_id {
+                    match orientation {
+                        TabOrientation::Horizontal => {
+                            if ix < dragged_tab.ix {
+                                styled_tab = styled_tab.border_l_2();
+                            } else if ix > dragged_tab.ix {
+                                styled_tab = styled_tab.border_r_2();
+                            }
+                        }
+                        TabOrientation::Vertical => {
+                            if ix < dragged_tab.ix {
+                                styled_tab = styled_tab.border_t_2();
+                            } else if ix > dragged_tab.ix {
+                                styled_tab = styled_tab.border_b_2();
+                            }
+                        }
+                    }
                 }
 
                 styled_tab
@@ -3066,7 +3243,7 @@ impl Pane {
             })
             .child(
                 h_flex()
-                    .id(("pane-tab-content", ix))
+                    .id(content_id)
                     .gap_1()
                     .children(if let Some(icon) = icon {
                         Some(icon)
@@ -3111,7 +3288,7 @@ impl Pane {
         let menu_context = item.item_focus_handle(cx);
         let item_handle = item.boxed_clone();
 
-        right_click_menu(ix)
+        right_click_menu(tab_id)
             .trigger(|_, _, _| tab)
             .menu(move |window, cx| {
                 let pane = pane.clone();
