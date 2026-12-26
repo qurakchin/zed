@@ -32,10 +32,10 @@ use std::{
 };
 use task::TaskId;
 use terminal::{
-    Clear, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes, MouseInputMode, Paste,
-    PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom,
-    ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal, TerminalBounds,
-    ToggleViMode,
+    Clear, Copy, Event, HoveredWord, MAX_TAB_TITLE_LEN, MaybeNavigationTarget, Modes,
+    MouseInputMode, Paste, PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus,
+    Terminal, TerminalBounds, ToggleViMode, sanitize_osc_title,
     terminal_settings::{CursorShape, TerminalSettings},
 };
 use terminal_element::TerminalElement;
@@ -47,7 +47,7 @@ use ui::{
     prelude::*,
     scrollbars::{self, ScrollbarVisibility},
 };
-use util::ResultExt;
+use util::{ResultExt, truncate_and_trailoff};
 use workspace::{
     CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
@@ -141,6 +141,7 @@ pub struct TerminalView {
     self_handle: WeakEntity<Self>,
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
+    rename_initial_title: Option<String>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
 }
@@ -279,6 +280,7 @@ impl TerminalView {
             self_handle: cx.entity().downgrade(),
             rename_editor: None,
             rename_editor_subscription: None,
+            rename_initial_title: None,
             _subscriptions: subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
         }
@@ -448,7 +450,13 @@ impl TerminalView {
     }
 
     pub fn set_custom_title(&mut self, label: Option<String>, cx: &mut Context<Self>) {
-        let label = label.filter(|l| !l.trim().is_empty());
+        let label = label
+            .map(|label| sanitize_osc_title(&label))
+            .filter(|label| !label.is_empty());
+        self.set_sanitized_custom_title(label, cx);
+    }
+
+    fn set_sanitized_custom_title(&mut self, label: Option<String>, cx: &mut Context<Self>) {
         if self.custom_title != label {
             self.custom_title = label;
             self.needs_serialize = true;
@@ -472,29 +480,43 @@ impl TerminalView {
             .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
     }
 
-    fn finish_renaming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_renaming(
+        &mut self,
+        save: bool,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = self.rename_editor.take() else {
             return;
         };
         self.rename_editor_subscription = None;
+        let initial_title = self.rename_initial_title.take();
         if save {
-            let new_label = editor.read(cx).text(cx).trim().to_string();
+            let new_label = sanitize_osc_title(&editor.read(cx).text(cx));
             let label = if new_label.is_empty() {
+                None
+            } else if self.custom_title.is_none()
+                && initial_title.as_deref() == Some(new_label.as_str())
+            {
+                // Avoid freezing a live dynamic title (e.g. a spinner frame)
+                // into `custom_title` when confirming without edits.
                 None
             } else {
                 // Only set custom_title if the text differs from the terminal's dynamic title.
-                // This prevents subtle layout changes when clicking away without making changes.
-                let terminal_title = self.terminal.read(cx).title(true);
+                let terminal_title = sanitize_osc_title(&self.terminal.read(cx).title(false));
                 if new_label == terminal_title {
                     None
                 } else {
                     Some(new_label)
                 }
             };
-            self.set_custom_title(label, cx);
+            self.set_sanitized_custom_title(label, cx);
         }
         cx.notify();
-        self.focus_handle.focus(window, cx);
+        if restore_focus {
+            self.focus_handle.focus(window, cx);
+        }
     }
 
     pub fn rename_terminal(
@@ -510,7 +532,7 @@ impl TerminalView {
         let current_label = self
             .custom_title
             .clone()
-            .unwrap_or_else(|| self.terminal.read(cx).title(true));
+            .unwrap_or_else(|| sanitize_osc_title(&self.terminal.read(cx).title(false)));
 
         let rename_editor = cx.new(|cx| Editor::single_line(window, cx));
         let rename_editor_subscription = cx.subscribe_in(&rename_editor, window, {
@@ -525,7 +547,7 @@ impl TerminalView {
                             .as_ref()
                             .is_some_and(|current| current == &rename_editor);
                         if still_current && !rename_editor.focus_handle(cx).is_focused(window) {
-                            this.finish_renaming(false, window, cx);
+                            this.finish_renaming(false, false, window, cx);
                         }
                     });
                 }
@@ -534,6 +556,7 @@ impl TerminalView {
 
         self.rename_editor = Some(rename_editor.clone());
         self.rename_editor_subscription = Some(rename_editor_subscription);
+        self.rename_initial_title = Some(current_label.clone());
 
         rename_editor.update(cx, |editor, cx| {
             editor.set_text(current_label, window, cx);
@@ -1201,7 +1224,13 @@ fn subscribe_for_terminal_events(
                 }
 
                 Event::TitleChanged => {
-                    cx.emit(ItemEvent::UpdateTab);
+                    if terminal_view
+                        .custom_title
+                        .as_ref()
+                        .is_none_or(|title| title.is_empty())
+                    {
+                        cx.emit(ItemEvent::UpdateTab);
+                    }
                 }
 
                 Event::NewNavigationTarget(maybe_navigation_target) => {
@@ -1530,12 +1559,19 @@ impl Item for TerminalView {
 
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
         let terminal = self.terminal().read(cx);
-        let title = self
+        let title = match self
             .custom_title
             .as_ref()
-            .filter(|title| !title.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| terminal.title(true));
+            .filter(|title| !title.is_empty())
+        {
+            // Width-bounded containers (vertical strips, the tab switcher)
+            // truncate the full title at the container edge instead.
+            Some(custom_title) if params.truncate_title_middle => custom_title.clone(),
+            // Horizontal tabs content-size their tabs, so cap custom titles by
+            // characters, the same way `terminal.title(true)` does for OSC titles.
+            Some(custom_title) => truncate_and_trailoff(custom_title, MAX_TAB_TITLE_LEN),
+            None => terminal.title(!params.truncate_title_middle),
+        };
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
             Some(terminal_task) => match &terminal_task.status {
@@ -1566,8 +1602,8 @@ impl Item for TerminalView {
         h_flex()
             .gap_1()
             .group("term-tab-icon")
-            .when(!params.selected, |this| {
-                this.track_focus(&self.focus_handle)
+            .when(params.truncate_title_middle, |this| {
+                this.w_full().min_w_0().overflow_hidden()
             })
             .on_action(move |action: &RenameTerminal, window, cx| {
                 self_handle
@@ -1577,6 +1613,7 @@ impl Item for TerminalView {
             .child(
                 h_flex()
                     .group("term-tab-icon")
+                    .when(params.truncate_title_middle, |this| this.flex_none())
                     .child(
                         div()
                             .when(rerun_button.is_some(), |this| {
@@ -1596,10 +1633,14 @@ impl Item for TerminalView {
             .child(
                 div()
                     .relative()
+                    .when(params.truncate_title_middle, |this| this.flex_1().min_w_0())
                     .child(
                         Label::new(title)
                             .single_line()
                             .color(params.text_color())
+                            .when(params.truncate_title_middle, |this| {
+                                this.truncate_middle().flex_1()
+                            })
                             .when(self.is_renaming(), |this| this.alpha(0.)),
                     )
                     .when_some(self.rename_editor.clone(), |this, editor| {
@@ -1615,14 +1656,14 @@ impl Item for TerminalView {
                                 .on_action(move |_: &menu::Confirm, window, cx| {
                                     self_handle
                                         .update(cx, |this, cx| {
-                                            this.finish_renaming(true, window, cx)
+                                            this.finish_renaming(true, true, window, cx)
                                         })
                                         .ok();
                                 })
                                 .on_action(move |_: &menu::Cancel, window, cx| {
                                     self_handle_cancel
                                         .update(cx, |this, cx| {
-                                            this.finish_renaming(false, window, cx)
+                                            this.finish_renaming(false, true, window, cx)
                                         })
                                         .ok();
                                 }),
@@ -1698,20 +1739,14 @@ impl Item for TerminalView {
                     return false;
                 };
 
-                if !terminal_panel.read(cx).center.panes().contains(&&this_pane) {
+                let Some(group_id) = terminal_panel.read(cx).group_id_for_pane(&this_pane)
+                else {
                     return false;
-                }
+                };
 
                 let source = tab.pane.clone();
                 let item_id_to_move = item.item_id();
-                let is_zoomed = {
-                    let terminal_panel = terminal_panel.read(cx);
-                    if terminal_panel.active_pane == this_pane {
-                        active_pane.is_zoomed()
-                    } else {
-                        terminal_panel.active_pane.read(cx).is_zoomed()
-                    }
-                };
+                let is_zoomed = terminal_panel.read(cx).is_zoomed;
 
                 let workspace = workspace.downgrade();
                 let terminal_panel = terminal_panel.downgrade();
@@ -1722,19 +1757,43 @@ impl Item for TerminalView {
                     .spawn(cx, async move |cx| {
                         cx.update(|window, cx| {
                             let Ok(new_pane) = terminal_panel.update(cx, |terminal_panel, cx| {
+                                let Some(gix) = terminal_panel.group_ix_for_id(group_id)
+                                else {
+                                    return anyhow::Ok(None);
+                                };
+                                if !terminal_panel.groups[gix]
+                                    .group
+                                    .panes()
+                                    .iter()
+                                    .any(|pane| pane.entity_id() == this_pane.entity_id())
+                                {
+                                    return anyhow::Ok(None);
+                                }
                                 let new_pane = terminal_panel::new_terminal_pane(
                                     workspace, project, is_zoomed, window, cx,
                                 );
-                                terminal_panel.apply_tab_bar_buttons(&new_pane, cx);
-                                terminal_panel
-                                    .center
-                                    .split(&this_pane, &new_pane, split_direction);
-                                anyhow::Ok(new_pane)
+                                let previous_active_pane = terminal_panel.groups[gix].active_pane.clone();
+                                let previous_active_group_id = terminal_panel
+                                    .groups
+                                    .get(terminal_panel.active_group_ix)
+                                    .map(|group| group.id);
+                                let group = &mut terminal_panel.groups[gix];
+                                group.group.split(&this_pane, &new_pane, split_direction);
+                                group.active_pane = new_pane.clone();
+                                terminal_panel.active_group_ix = gix;
+                                cx.notify();
+                                anyhow::Ok(Some((
+                                    new_pane,
+                                    previous_active_pane,
+                                    previous_active_group_id,
+                                )))
                             }) else {
                                 return;
                             };
 
-                            let Some(new_pane) = new_pane.log_err() else {
+                            let Some(Some((new_pane, previous_active_pane, previous_active_group_id))) =
+                                new_pane.log_err()
+                            else {
                                 return;
                             };
 
@@ -1742,11 +1801,29 @@ impl Item for TerminalView {
                                 &source,
                                 &new_pane,
                                 item_id_to_move,
-                                new_pane.read(cx).active_item_index(),
+                                0,
                                 true,
                                 window,
                                 cx,
                             );
+                            let moved = new_pane.read(cx).items_len() > 0;
+                            let _ = terminal_panel.update(cx, |terminal_panel, cx| {
+                                if moved {
+                                    terminal_panel.serialize(cx);
+                                    cx.notify();
+                                    return;
+                                }
+                                // The dragged terminal disappeared before the
+                                // deferred move landed; drop the empty split
+                                // pane and restore the previous active state.
+                                terminal_panel.rollback_failed_split_drop(
+                                    group_id,
+                                    &new_pane,
+                                    previous_active_pane,
+                                    previous_active_group_id,
+                                    cx,
+                                );
+                            });
                         })
                         .ok();
                     })
@@ -1802,6 +1879,20 @@ impl Item for TerminalView {
             vec![("Rename".into(), Box::new(RenameTerminal))]
         } else {
             Vec::new()
+        }
+    }
+
+    fn handle_tab_context_menu_action(
+        &mut self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if action.as_any().is::<RenameTerminal>() {
+            self.rename_terminal(&RenameTerminal, window, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -1869,7 +1960,7 @@ impl Item for TerminalView {
     }
 
     fn breadcrumb_location(&self, cx: &App) -> ToolbarItemLocation {
-        if self.show_breadcrumbs && !self.terminal().read(cx).breadcrumb_text.trim().is_empty() {
+        if self.show_breadcrumbs && !self.terminal().read(cx).breadcrumb_text().is_empty() {
             ToolbarItemLocation::PrimaryLeft
         } else {
             ToolbarItemLocation::Hidden
@@ -1879,7 +1970,7 @@ impl Item for TerminalView {
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
         Some((
             vec![HighlightedText {
-                text: self.terminal().read(cx).breadcrumb_text.clone().into(),
+                text: self.terminal().read(cx).breadcrumb_text().to_owned().into(),
                 highlights: vec![],
             }],
             None,
@@ -1994,8 +2085,7 @@ impl SerializableItem for TerminalView {
                     let custom_title = db
                         .get_custom_title(item_id, workspace_id)
                         .log_err()
-                        .flatten()
-                        .filter(|title| !title.trim().is_empty());
+                        .flatten();
                     (cwd, custom_title)
                 })
                 .ok()
@@ -2014,8 +2104,11 @@ impl SerializableItem for TerminalView {
                         window,
                         cx,
                     );
-                    if custom_title.is_some() {
-                        view.custom_title = custom_title;
+                    if let Some(custom_title) = custom_title {
+                        let sanitized = sanitize_osc_title(&custom_title);
+                        if !sanitized.is_empty() {
+                            view.custom_title = Some(sanitized);
+                        }
                     }
                     view
                 })
@@ -3556,6 +3649,158 @@ mod tests {
             view.set_custom_title(Some("new_label".to_string()), cx);
             assert!(view.needs_serialize);
         });
+    }
+
+    #[gpui::test]
+    async fn test_custom_title_overrides_osc_title(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (project, workspace) = init_test(cx).await;
+
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;osc-title\x07", cx);
+        });
+        cx.run_until_parked();
+
+        let terminal_view = cx
+            .add_window(|window, cx| {
+                TerminalView::new(
+                    terminal,
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .root(cx)
+            .unwrap();
+
+        terminal_view.update(cx, |view, cx| {
+            view.set_custom_title(Some("custom-title".to_string()), cx);
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                "custom-title",
+                "an explicit custom title must win over an OSC title"
+            );
+            view.set_custom_title(None, cx);
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                "osc-title",
+                "clearing the custom title should fall back to the OSC title"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_osc_title_breadcrumbs_and_custom_title_sanitization(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (project, workspace) = init_test(cx).await;
+
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+
+        let payload = format!("\x1b]0;  \u{7f}\u{9b}\u{202e}{}   extra  \x07", "x".repeat(254));
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(payload.as_bytes(), cx);
+        });
+        cx.run_until_parked();
+
+        let terminal_view = cx
+            .add_window(|window, cx| {
+                let mut view = TerminalView::new(
+                    terminal.clone(),
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                );
+                view.show_breadcrumbs = true;
+                view
+            })
+            .root(cx)
+            .unwrap();
+
+        let expected = "x".repeat(254);
+        let expected_truncated = format!("{}…", "x".repeat(25));
+        terminal_view.read_with(cx, |view, cx| {
+            let terminal = terminal.read(cx);
+            assert_eq!(terminal.breadcrumb_text(), expected);
+            assert_eq!(terminal.title(false), expected);
+            assert_eq!(view.tab_content_text(0, cx).as_ref(), expected_truncated);
+            assert_eq!(view.tab_content_text(1, cx).as_ref(), expected);
+            assert_eq!(view.breadcrumb_location(cx), ToolbarItemLocation::PrimaryLeft);
+            let (segments, _) = view.breadcrumbs(cx).expect("breadcrumbs");
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].text.as_ref(), expected);
+        });
+
+        // Custom titles use the same write-path sanitization and cap, and suppress
+        // redundant UpdateTab emissions when OSC titles change underneath.
+        let update_tab_count = std::rc::Rc::new(std::cell::RefCell::new(0));
+        let update_breadcrumbs_count = std::rc::Rc::new(std::cell::RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let update_tab_count = update_tab_count.clone();
+            let update_breadcrumbs_count = update_breadcrumbs_count.clone();
+            cx.subscribe(&terminal_view, move |_, event: &ItemEvent, _| match event {
+                ItemEvent::UpdateTab => *update_tab_count.borrow_mut() += 1,
+                ItemEvent::UpdateBreadcrumbs => *update_breadcrumbs_count.borrow_mut() += 1,
+                _ => {}
+            })
+        });
+
+        terminal_view.update(cx, |view, cx| {
+            view.set_custom_title(Some("  \u{7f}\u{9b}\u{202e}custom  ".to_string()), cx);
+            assert_eq!(view.custom_title(), Some("custom"));
+            view.set_custom_title(Some("c".repeat(300)), cx);
+            assert_eq!(
+                view.custom_title().map(|title| title.chars().count()),
+                Some(256)
+            );
+        });
+        assert_eq!(*update_tab_count.borrow(), 2);
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;ignored\x07", cx);
+        });
+        cx.run_until_parked();
+        let update_tab_before = *update_tab_count.borrow();
+        let update_breadcrumbs_before = *update_breadcrumbs_count.borrow();
+
+        // Direct TitleChanged must not re-emit UpdateTab while custom_title shadows it.
+        terminal.update(cx, |_, cx| {
+            cx.emit(Event::TitleChanged);
+            cx.emit(Event::BreadcrumbsChanged);
+        });
+        cx.run_until_parked();
+        assert_eq!(*update_tab_count.borrow(), update_tab_before);
+        assert_eq!(*update_breadcrumbs_count.borrow(), update_breadcrumbs_before + 1);
+
+        terminal_view.update(cx, |view, cx| {
+            view.set_custom_title(None, cx);
+            assert_eq!(view.tab_content_text(0, cx).as_ref(), "ignored");
+        });
+        assert_eq!(*update_tab_count.borrow(), update_tab_before + 1);
     }
 
     #[gpui::test]

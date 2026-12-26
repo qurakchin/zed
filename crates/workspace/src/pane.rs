@@ -20,10 +20,10 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context,
-    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
-    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
-    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    prelude::*,
+    DragMoveEvent, ElementId, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
+    FocusOutEvent, Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point,
+    PromptLevel, Render, ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle,
+    Window, actions, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabPosition,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar,
+    TabPosition, Tooltip, prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -441,6 +441,7 @@ pub struct Pane {
     /// Otherwise, when `display_nav_history_buttons` is Some, it determines whether nav buttons should be displayed.
     display_nav_history_buttons: Option<bool>,
     double_click_dispatch_action: Box<dyn Action>,
+    single_item_mode: bool,
     save_modals_spawned: HashSet<EntityId>,
     pub new_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub split_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -611,6 +612,7 @@ impl Pane {
             ),
             _subscriptions: subscriptions,
             double_click_dispatch_action,
+            single_item_mode: false,
             save_modals_spawned: HashSet::default(),
             split_item_context_menu_handle: Default::default(),
             new_item_context_menu_handle: Default::default(),
@@ -841,6 +843,17 @@ impl Pane {
         >,
     ) {
         self.can_split_predicate = can_split_predicate;
+    }
+
+    /// Restricts this pane to at most one item at a time. Used by panes owned
+    /// by views that render their own tab strip (such as the terminal panel),
+    /// where pane-level multi-tab state and batch close actions must stay idle.
+    pub fn set_single_item_mode(&mut self, enabled: bool) {
+        self.single_item_mode = enabled;
+    }
+
+    fn handle_double_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.dispatch_action(self.double_click_dispatch_action.boxed_clone(), cx);
     }
 
     pub fn set_can_toggle_zoom(&mut self, can_toggle_zoom: bool, cx: &mut Context<Self>) {
@@ -1223,6 +1236,10 @@ impl Pane {
             .items
             .iter()
             .any(|existing_item| existing_item.item_id() == item.item_id());
+        debug_assert!(
+            !self.single_item_mode || item_already_exists || self.items.is_empty(),
+            "single-item pane must not hold more than one item"
+        );
 
         let mut replaces_existing_item_in_pane = false;
 
@@ -2782,7 +2799,7 @@ impl Pane {
         self.pinned_tab_count > ix
     }
 
-    fn has_unpinned_tabs(&self) -> bool {
+    pub fn has_unpinned_tabs(&self) -> bool {
         self.pinned_tab_count < self.items.len()
     }
 
@@ -2909,7 +2926,9 @@ impl Pane {
                     }
                 })
                 .on_click(cx.listener(move |pane, _, window, cx| {
-                    if let Some(item) = pane.item_for_index(ix) {
+                    if let Some(ix) = pane.index_for_item_id(item_id)
+                        && let Some(item) = pane.item_for_index(ix)
+                    {
                         item.toggle_read_only(window, cx);
                     }
                 }))
@@ -2919,6 +2938,7 @@ impl Pane {
 
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
+        let pane_entity_id = cx.entity().entity_id();
         let tab = Tab::new(ix)
             .position(if is_first_item {
                 TabPosition::First
@@ -2942,15 +2962,19 @@ impl Pane {
                             .into_iter()
                             .find(|(label, _)| label.as_ref() == "Rename")
                         {
-                            // Dispatch action directly through the focus handle to avoid
-                            // relay_action's intermediate focus step which can interfere
-                            // with inline editors.
-                            let focus_handle = item_handle.item_focus_handle(cx);
-                            focus_handle.dispatch_action(&*action, window, cx);
+                            // Dispatch action directly through the item or its focus
+                            // handle to avoid relay_action's intermediate focus step
+                            // which can interfere with inline editors.
+                            if !item_handle.handle_tab_context_menu_action(
+                                &*action, window, cx,
+                            ) {
+                                let focus_handle = item_handle.item_focus_handle(cx);
+                                focus_handle.dispatch_action(&*action, window, cx);
+                            }
                             return;
                         }
                     }
-                    pane.activate_item(ix, true, true, window, cx)
+                    pane.activate_item(ix, true, true, window, cx);
                 }
             }))
             .on_aux_click(
@@ -2980,10 +3004,15 @@ impl Pane {
                     .border_color(cx.theme().colors().drop_target_border)
                     .border_0();
 
-                if ix < dragged_tab.ix {
-                    styled_tab = styled_tab.border_l_2();
-                } else if ix > dragged_tab.ix {
-                    styled_tab = styled_tab.border_r_2();
+                // `dragged_tab.ix` is an index in the source pane; it is only
+                // comparable with this tab's index when the drag started in this
+                // same pane. Cross-pane drags keep just the drop background.
+                if dragged_tab.pane.entity_id() == pane_entity_id {
+                    if ix < dragged_tab.ix {
+                        styled_tab = styled_tab.border_l_2();
+                    } else if ix > dragged_tab.ix {
+                        styled_tab = styled_tab.border_r_2();
+                    }
                 }
 
                 styled_tab
@@ -2997,13 +3026,17 @@ impl Pane {
             .on_drop(
                 cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
                     this.drag_split_direction = None;
-                    this.handle_tab_drop(dragged_tab, ix, false, window, cx)
+                    let Some(target_ix) = this.index_for_item_id(item_id) else {
+                        return;
+                    };
+                    this.handle_tab_drop(dragged_tab, target_ix, false, window, cx)
                 }),
             )
             .on_drop(
                 cx.listener(move |this, selection: &DraggedSelection, window, cx| {
                     this.drag_split_direction = None;
-                    this.handle_dragged_selection_drop(selection, Some(ix), window, cx)
+                    let target_ix = this.index_for_item_id(item_id).unwrap_or(ix);
+                    this.handle_dragged_selection_drop(selection, Some(target_ix), window, cx)
                 }),
             )
             .on_drop(cx.listener(move |this, paths, window, cx| {
@@ -3023,7 +3056,9 @@ impl Pane {
                         .size(ButtonSize::None)
                         .icon_size(IconSize::Small)
                         .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.unpin_tab_at(ix, window, cx);
+                            if let Some(ix) = pane.index_for_item_id(item_id) {
+                                pane.unpin_tab_at(ix, window, cx);
+                            }
                         }))
                 } else {
                     end_slot_action = &CloseActiveItem {
@@ -3066,7 +3101,6 @@ impl Pane {
             })
             .child(
                 h_flex()
-                    .id(("pane-tab-content", ix))
                     .gap_1()
                     .children(if let Some(icon) = icon {
                         Some(icon)
@@ -3111,11 +3145,12 @@ impl Pane {
         let menu_context = item.item_focus_handle(cx);
         let item_handle = item.boxed_clone();
 
-        right_click_menu(ix)
+        right_click_menu(tab_id)
             .trigger(|_, _, _| tab)
             .menu(move |window, cx| {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
+                let menu_item_handle = item_handle.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
@@ -3249,7 +3284,9 @@ impl Pane {
                                         "Unpin Tab",
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
-                                            pane.unpin_tab_at(ix, window, cx);
+                                            if let Some(ix) = pane.index_for_item_id(item_id) {
+                                                pane.unpin_tab_at(ix, window, cx);
+                                            }
                                         }),
                                     )
                                 } else {
@@ -3257,7 +3294,9 @@ impl Pane {
                                         "Pin Tab",
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
-                                            pane.pin_tab_at(ix, window, cx);
+                                            if let Some(ix) = pane.index_for_item_id(item_id) {
+                                                pane.pin_tab_at(ix, window, cx);
+                                            }
                                         }),
                                     )
                                 }
@@ -3274,7 +3313,9 @@ impl Pane {
                                 read_only_label,
                                 None,
                                 window.handler_for(&pane, move |pane, window, cx| {
-                                    if let Some(item) = pane.item_for_index(ix) {
+                                    if let Some(ix) = pane.index_for_item_id(item_id)
+                                        && let Some(item) = pane.item_for_index(ix)
+                                    {
                                         item.toggle_read_only(window, cx);
                                     }
                                 }),
@@ -3470,7 +3511,26 @@ impl Pane {
                     if !extra_actions.is_empty() {
                         menu = menu.separator();
                         for (label, action) in extra_actions {
-                            menu = menu.action(label, action);
+                            let focus_handle = menu_context.clone();
+                            let item_handle = menu_item_handle.clone();
+                            let action_for_handler = action.boxed_clone();
+                            menu = menu.item(ContextMenuItem::Entry(
+                                ContextMenuEntry::new(label)
+                                    .action(action)
+                                    .handler(move |window, cx| {
+                                        if !item_handle.handle_tab_context_menu_action(
+                                            &*action_for_handler,
+                                            window,
+                                            cx,
+                                        ) {
+                                            focus_handle.dispatch_action(
+                                                &*action_for_handler,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            ));
                         }
                     }
 
@@ -3751,7 +3811,7 @@ impl Pane {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 {
-                    window.dispatch_action(this.double_click_dispatch_action.boxed_clone(), cx);
+                    this.handle_double_click(window, cx);
                 }
             }))
     }
@@ -3797,7 +3857,7 @@ impl Pane {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 {
-                    window.dispatch_action(this.double_click_dispatch_action.boxed_clone(), cx);
+                    this.handle_double_click(window, cx);
                 }
             }))
     }
@@ -3878,6 +3938,14 @@ impl Pane {
             && let Some(active_item) = self.active_item()
             && active_item.handle_drop(self, dragged_tab, window, cx)
         {
+            return;
+        }
+
+        // Single-item panes (such as terminal groups) never receive items
+        // through the workspace canvas fallback, including when the pane is
+        // still empty. Terminal drops are routed through the terminal panel's
+        // own drag targets; everything else is a no-op.
+        if is_pane_target && self.single_item_mode {
             return;
         }
 
@@ -4493,113 +4561,110 @@ impl Render for Pane {
             .on_action(cx.listener(Self::navigate_forward))
             .on_action(cx.listener(Self::go_to_older_tag))
             .on_action(cx.listener(Self::go_to_newer_tag))
-            .on_action(
-                cx.listener(|pane: &mut Pane, action: &ActivateItem, window, cx| {
-                    pane.activate_item(
-                        action.0.min(pane.items.len().saturating_sub(1)),
-                        true,
-                        true,
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .on_action(cx.listener(Self::alternate_file))
-            .on_action(cx.listener(Self::activate_last_item))
-            .on_action(cx.listener(Self::activate_previous_item))
-            .on_action(cx.listener(Self::activate_next_item))
-            .on_action(cx.listener(Self::swap_item_left))
-            .on_action(cx.listener(Self::swap_item_right))
-            .on_action(cx.listener(Self::toggle_pin_tab))
-            .on_action(cx.listener(Self::unpin_all_tabs))
-            .when(PreviewTabsSettings::get_global(cx).enabled, |this| {
+            .when(!self.single_item_mode, |this| {
                 this.on_action(
-                    cx.listener(|pane: &mut Pane, _: &TogglePreviewTab, window, cx| {
-                        if let Some(active_item_id) = pane.active_item().map(|i| i.item_id()) {
-                            if pane.is_active_preview_item(active_item_id) {
-                                pane.unpreview_item_if_preview(active_item_id);
-                            } else {
-                                pane.replace_preview_item_id(active_item_id, window, cx);
-                            }
-                        }
+                    cx.listener(|pane: &mut Pane, action: &ActivateItem, window, cx| {
+                        pane.activate_item(
+                            action.0.min(pane.items.len().saturating_sub(1)),
+                            true,
+                            true,
+                            window,
+                            cx,
+                        );
                     }),
                 )
-            })
-            .on_action(
-                cx.listener(|pane: &mut Self, action: &CloseActiveItem, window, cx| {
-                    pane.close_active_item(action, window, cx)
-                        .detach_and_log_err(cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|pane: &mut Self, action: &CloseOtherItems, window, cx| {
-                    pane.close_other_items(action, None, window, cx)
-                        .detach_and_log_err(cx);
-                }),
-            )
-            .on_action(
-                cx.listener(|pane: &mut Self, action: &CloseCleanItems, window, cx| {
-                    pane.close_clean_items(action, window, cx)
-                        .detach_and_log_err(cx)
-                }),
-            )
-            .on_action(cx.listener(
-                |pane: &mut Self, action: &CloseItemsToTheLeft, window, cx| {
-                    pane.close_items_to_the_left_by_id(None, action, window, cx)
-                        .detach_and_log_err(cx)
-                },
-            ))
-            .on_action(cx.listener(
-                |pane: &mut Self, action: &CloseItemsToTheRight, window, cx| {
-                    pane.close_items_to_the_right_by_id(None, action, window, cx)
-                        .detach_and_log_err(cx)
-                },
-            ))
-            .on_action(
-                cx.listener(|pane: &mut Self, action: &CloseAllItems, window, cx| {
-                    pane.close_all_items(action, window, cx)
-                        .detach_and_log_err(cx)
-                }),
-            )
-            .on_action(cx.listener(
-                |pane: &mut Self, action: &CloseMultibufferItems, window, cx| {
-                    pane.close_multibuffer_items(action, window, cx)
-                        .detach_and_log_err(cx)
-                },
-            ))
-            .on_action(cx.listener(
-                |pane: &mut Self, action: &RevealInProjectPanel, _window, cx| {
-                    let entry_id = action.entry_id.map(ProjectEntryId::from_proto);
-                    let active_project_path =
-                        pane.active_item().and_then(|item| item.project_path(cx));
-
-                    pane.project
-                        .update(cx, |project, cx| {
-                            let entry_id = entry_id.or_else(|| {
-                                active_project_path
-                                    .as_ref()
-                                    .and_then(|path| project.entry_for_path(path, cx))
-                                    .map(|entry| entry.id)
-                            });
-                            if let Some(entry_id) = entry_id
-                                && project
-                                    .worktree_for_entry(entry_id, cx)
-                                    .is_some_and(|worktree| worktree.read(cx).is_visible())
-                            {
-                                return cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                .on_action(cx.listener(Self::alternate_file))
+                .on_action(cx.listener(Self::activate_last_item))
+                .on_action(cx.listener(Self::activate_previous_item))
+                .on_action(cx.listener(Self::activate_next_item))
+                .on_action(cx.listener(Self::swap_item_left))
+                .on_action(cx.listener(Self::swap_item_right))
+                .on_action(cx.listener(Self::toggle_pin_tab))
+                .on_action(cx.listener(Self::unpin_all_tabs))
+                .when(PreviewTabsSettings::get_global(cx).enabled, |this| {
+                    this.on_action(
+                        cx.listener(|pane: &mut Pane, _: &TogglePreviewTab, window, cx| {
+                            if let Some(active_item_id) = pane.active_item().map(|i| i.item_id()) {
+                                if pane.is_active_preview_item(active_item_id) {
+                                    pane.unpreview_item_if_preview(active_item_id);
+                                } else {
+                                    pane.replace_preview_item_id(active_item_id, window, cx);
+                                }
                             }
+                        }),
+                    )
+                })
+                .on_action(
+                    cx.listener(|pane: &mut Self, action: &CloseActiveItem, window, cx| {
+                        pane.close_active_item(action, window, cx)
+                            .detach_and_log_err(cx)
+                    }),
+                )
+                .on_action(
+                    cx.listener(|pane: &mut Self, action: &CloseOtherItems, window, cx| {
+                        pane.close_other_items(action, None, window, cx)
+                            .detach_and_log_err(cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|pane: &mut Self, action: &CloseCleanItems, window, cx| {
+                        pane.close_clean_items(action, window, cx)
+                            .detach_and_log_err(cx)
+                    }),
+                )
+                .on_action(cx.listener(
+                    |pane: &mut Self, action: &CloseItemsToTheLeft, window, cx| {
+                        pane.close_items_to_the_left_by_id(None, action, window, cx)
+                            .detach_and_log_err(cx)
+                    },
+                ))
+                .on_action(cx.listener(
+                    |pane: &mut Self, action: &CloseItemsToTheRight, window, cx| {
+                        pane.close_items_to_the_right_by_id(None, action, window, cx)
+                            .detach_and_log_err(cx)
+                    },
+                ))
+                .on_action(
+                    cx.listener(|pane: &mut Self, action: &CloseAllItems, window, cx| {
+                        pane.close_all_items(action, window, cx)
+                            .detach_and_log_err(cx)
+                    }),
+                )
+                .on_action(cx.listener(
+                    |pane: &mut Self, action: &CloseMultibufferItems, window, cx| {
+                        pane.close_multibuffer_items(action, window, cx)
+                            .detach_and_log_err(cx)
+                    },
+                ))
+                .on_action(cx.listener(
+                    |pane: &mut Self, action: &RevealInProjectPanel, _window, cx| {
+                        let entry_id = action.entry_id.map(ProjectEntryId::from_proto);
+                        let active_project_path =
+                            pane.active_item().and_then(|item| item.project_path(cx));
 
-                            // When no entry is found, which is the case when
-                            // working with an unsaved buffer, or the worktree
-                            // is not visible, for example, a file that doesn't
-                            // belong to an open project, we can't reveal the
-                            // entry but we still want to activate the project
-                            // panel.
-                            cx.emit(project::Event::ActivateProjectPanel);
-                        })
-                        .log_err();
-                },
-            ))
+                        pane.project
+                            .update(cx, |project, cx| {
+                                let entry_id = entry_id.or_else(|| {
+                                    active_project_path
+                                        .as_ref()
+                                        .and_then(|path| project.entry_for_path(path, cx))
+                                        .map(|entry| entry.id)
+                                });
+                                if let Some(entry_id) = entry_id
+                                    && project
+                                        .worktree_for_entry(entry_id, cx)
+                                        .is_some_and(|worktree| worktree.read(cx).is_visible())
+                                {
+                                    return cx
+                                        .emit(project::Event::RevealInProjectPanel(entry_id));
+                                }
+
+                                cx.emit(project::Event::ActivateProjectPanel);
+                            })
+                            .log_err();
+                    },
+                ))
+            })
             .on_action(cx.listener(|_, _: &menu::Cancel, window, cx| {
                 if cx.stop_active_drag(window) {
                 } else {
@@ -4639,10 +4704,7 @@ impl Render for Pane {
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
                                         if event.click_count() == 2 {
-                                            window.dispatch_action(
-                                                this.double_click_dispatch_action.boxed_clone(),
-                                                cx,
-                                            );
+                                            this.handle_double_click(window, cx);
                                         }
                                     },
                                 ));

@@ -1,5 +1,5 @@
 use collections::HashMap;
-use gpui::{FontFallbacks, FontFeatures, FontWeight, Pixels};
+use gpui::{FontFallbacks, FontFeatures, FontWeight, Pixels, px};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -7,8 +7,8 @@ pub use settings::AlternateScroll;
 
 use settings::{
     IntoGpui, PathHyperlinkRegex, RegisterSetting, ShowScrollbar, TerminalBell, TerminalBlink,
-    TerminalDockPosition, TerminalLineHeight, VenvSettings, WorkingDirectory,
-    merge_from::MergeFrom,
+    TerminalDockPosition, TerminalLineHeight, TerminalTabBarLayout, TerminalTabBarSide, VenvSettings,
+    WorkingDirectory, merge_from::MergeFrom,
 };
 use task::Shell;
 use theme_settings::FontFamilyName;
@@ -52,6 +52,22 @@ pub struct TerminalSettings {
     pub path_hyperlink_timeout_ms: u64,
     pub show_count_badge: bool,
     pub bell: TerminalBell,
+    pub tab_bar_layout: TerminalTabBarLayout,
+    pub tab_bar_side: TerminalTabBarSide,
+    pub tab_bar_width: Pixels,
+}
+
+pub const DEFAULT_TAB_BAR_WIDTH: f32 = 180.0;
+pub const MIN_TAB_BAR_WIDTH: f32 = 120.0;
+pub const MAX_TAB_BAR_WIDTH: f32 = 480.0;
+
+pub fn clamp_tab_bar_width(width: Pixels) -> Pixels {
+    let value = f32::from(width);
+    if value.is_finite() {
+        px(value.clamp(MIN_TAB_BAR_WIDTH, MAX_TAB_BAR_WIDTH))
+    } else {
+        px(DEFAULT_TAB_BAR_WIDTH)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -137,6 +153,9 @@ impl settings::Settings for TerminalSettings {
             path_hyperlink_timeout_ms: project_content.path_hyperlink_timeout_ms.unwrap(),
             show_count_badge: user_content.show_count_badge.unwrap(),
             bell: user_content.bell.unwrap(),
+            tab_bar_layout: user_content.tab_bar_layout.unwrap(),
+            tab_bar_side: user_content.tab_bar_side.unwrap(),
+            tab_bar_width: clamp_tab_bar_width(user_content.tab_bar_width.unwrap().into_gpui()),
         }
     }
 }
@@ -173,6 +192,71 @@ mod tests {
         LocalSettingsKind, LocalSettingsPath, SettingsLocation, SettingsStore, WorktreeId,
     };
     use util::rel_path::rel_path;
+
+    #[gpui::test]
+    fn test_terminal_tab_bar_layout_default_and_override(cx: &mut gpui::App) {
+        let mut store = SettingsStore::new(cx, &settings::default_settings());
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_layout,
+            TerminalTabBarLayout::Horizontal
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_side,
+            TerminalTabBarSide::Left
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_width,
+            gpui::px(180.)
+        );
+
+        store
+            .set_user_settings(
+                r#"{"terminal": {"tab_bar_layout": "vertical", "tab_bar_side": "right", "tab_bar_width": 240}}"#,
+                cx,
+            )
+            .expect("user terminal settings must parse");
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_layout,
+            TerminalTabBarLayout::Vertical
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_side,
+            TerminalTabBarSide::Right
+        );
+        assert_eq!(
+            store.get::<TerminalSettings>(None).tab_bar_width,
+            gpui::px(240.)
+        );
+
+        for (raw, expected) in [
+            ("0", MIN_TAB_BAR_WIDTH),
+            ("-40", MIN_TAB_BAR_WIDTH),
+            ("40", MIN_TAB_BAR_WIDTH),
+            ("10000", MAX_TAB_BAR_WIDTH),
+        ] {
+            store
+                .set_user_settings(&format!(r#"{{"terminal": {{"tab_bar_width": {raw}}}}}"#), cx)
+                .expect("user terminal settings must parse");
+            assert_eq!(
+                store.get::<TerminalSettings>(None).tab_bar_width,
+                gpui::px(expected),
+                "tab_bar_width {raw} should clamp to {expected}"
+            );
+        }
+
+        assert_eq!(
+            clamp_tab_bar_width(px(f32::NAN)),
+            px(DEFAULT_TAB_BAR_WIDTH)
+        );
+        assert_eq!(
+            clamp_tab_bar_width(px(f32::INFINITY)),
+            px(DEFAULT_TAB_BAR_WIDTH)
+        );
+        assert_eq!(
+            clamp_tab_bar_width(px(f32::NEG_INFINITY)),
+            px(DEFAULT_TAB_BAR_WIDTH)
+        );
+    }
 
     fn path_regexes<'a>(store: &'a SettingsStore, path: Option<&str>) -> &'a [String] {
         &store

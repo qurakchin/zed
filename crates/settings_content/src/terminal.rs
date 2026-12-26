@@ -236,6 +236,24 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: "off"
     pub bell: Option<TerminalBell>,
+    /// The layout of the terminal panel's tab bar.
+    ///
+    /// Default: "horizontal"
+    pub tab_bar_layout: Option<TerminalTabBarLayout>,
+    /// Which side of the terminal panel the vertical tab bar is placed on.
+    ///
+    /// Only applies when `tab_bar_layout` is "vertical".
+    ///
+    /// Default: "left"
+    pub tab_bar_side: Option<TerminalTabBarSide>,
+    /// The width of the vertical terminal tab bar in pixels.
+    ///
+    /// Only applies when `tab_bar_layout` is "vertical". Values are clamped to
+    /// `120..=480` (non-finite values fall back to `180`), and the rendered
+    /// width is also capped at `50%` of the terminal panel width.
+    ///
+    /// Default: 180
+    pub tab_bar_width: Option<crate::PixelSetting>,
 }
 
 crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
@@ -245,7 +263,8 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
         cursor_shape, blinking, alternate_scroll, option_as_meta, copy_on_select,
         keep_selection_on_copy, open_links_in_mouse_mode, button, dock, starts_open, flexible,
         default_width, default_height, max_scroll_history_lines, scroll_multiplier, toolbar,
-        scrollbar, minimum_contrast, show_count_badge, bell,
+        scrollbar, minimum_contrast, show_count_badge, bell, tab_bar_layout, tab_bar_side,
+        tab_bar_width,
     },
     defaults: {},
 });
@@ -486,6 +505,54 @@ pub enum TerminalBell {
     Off,
 }
 
+/// The orientation of the terminal panel's tab bar.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTabBarLayout {
+    /// Tabs are laid out in a horizontal strip.
+    #[default]
+    Horizontal,
+    /// Tabs are laid out in a vertical bar beside the terminal content.
+    Vertical,
+}
+
+/// Which side of the terminal panel the vertical tab bar is placed on.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTabBarSide {
+    /// The vertical tab bar is placed on the left side of the terminal content.
+    #[default]
+    Left,
+    /// The vertical tab bar is placed on the right side of the terminal content.
+    Right,
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
 )]
@@ -628,7 +695,60 @@ pub enum ActivateScript {
 mod test {
     use serde_json::json;
 
-    use crate::{PathHyperlinkRegexes, ProjectSettingsContent, Shell, merge_from::MergeFrom};
+    use crate::{
+        PathHyperlinkRegexes, ProjectSettingsContent, Shell, TerminalSettingsContent,
+        TerminalTabBarLayout, TerminalTabBarSide, merge_from::MergeFrom,
+    };
+
+    #[test]
+    fn test_terminal_tab_bar_layout() {
+        assert_eq!(
+            TerminalTabBarLayout::default(),
+            TerminalTabBarLayout::Horizontal
+        );
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarLayout::Horizontal).unwrap(),
+            json!("horizontal")
+        );
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarLayout::Vertical).unwrap(),
+            json!("vertical")
+        );
+        assert_eq!(
+            serde_json::from_value::<TerminalTabBarLayout>(json!("vertical")).unwrap(),
+            TerminalTabBarLayout::Vertical
+        );
+        assert!(serde_json::from_value::<TerminalTabBarLayout>(json!("diagonal")).is_err());
+
+        let content: TerminalSettingsContent =
+            serde_json::from_value(json!({"tab_bar_layout": "vertical"})).unwrap();
+        assert_eq!(content.tab_bar_layout, Some(TerminalTabBarLayout::Vertical));
+    }
+
+    #[test]
+    fn test_terminal_tab_bar_side_and_width() {
+        assert_eq!(TerminalTabBarSide::default(), TerminalTabBarSide::Left);
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarSide::Left).unwrap(),
+            json!("left")
+        );
+        assert_eq!(
+            serde_json::to_value(TerminalTabBarSide::Right).unwrap(),
+            json!("right")
+        );
+        assert_eq!(
+            serde_json::from_value::<TerminalTabBarSide>(json!("right")).unwrap(),
+            TerminalTabBarSide::Right
+        );
+        assert!(serde_json::from_value::<TerminalTabBarSide>(json!("top")).is_err());
+
+        let content: TerminalSettingsContent = serde_json::from_value(
+            json!({"tab_bar_side": "right", "tab_bar_width": 240.0}),
+        )
+        .unwrap();
+        assert_eq!(content.tab_bar_side, Some(TerminalTabBarSide::Right));
+        assert_eq!(content.tab_bar_width, Some(crate::PixelSetting(240.0)));
+    }
 
     #[test]
     fn test_path_hyperlink_regexes_preserve_entry_forms() -> anyhow::Result<()> {

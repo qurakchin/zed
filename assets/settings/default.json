@@ -2364,6 +2364,14 @@
     "show_count_badge": false,
     // Whether to invoke the OS-specific alert sound when the terminal bell (BEL character) is printed.
     "bell": "off",
+    // The layout of the terminal panel's tab bar: "horizontal" | "vertical".
+    "tab_bar_layout": "horizontal",
+    // Which side of the terminal panel the vertical tab bar is placed on: "left" | "right".
+    "tab_bar_side": "left",
+    // The width of the vertical terminal tab bar in pixels (clamped to
+    // 120..=480; non-finite values fall back to 180, and width is capped at
+    // 50% of the terminal panel width).
+    "tab_bar_width": 180,
   },
   "code_actions_on_format": {},
   // Settings related to running tasks.

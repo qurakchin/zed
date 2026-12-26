@@ -135,6 +135,8 @@ pub struct TabContentParams {
     pub deemphasized: bool,
     /// Maximum character length for the title. None = use the item's own default (typically MAX_TAB_TITLE_LEN).
     pub max_title_len: Option<usize>,
+    /// Render the title to fill a width-bounded container and truncate it at
+    /// the container edge (with an ellipsis) instead of hard-capping characters.
     pub truncate_title_middle: bool,
 }
 
@@ -406,6 +408,18 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     ) -> Vec<(SharedString, Box<dyn Action>)> {
         Vec::new()
     }
+
+    /// Handles an item-specific action triggered from a tab (double-click or
+    /// context menu) directly, without requiring the item's focus handle to
+    /// be mounted. Returns `false` to fall back to action dispatch.
+    fn handle_tab_context_menu_action(
+        &mut self,
+        _action: &dyn Action,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
+    }
 }
 
 pub trait SerializableItem: Item {
@@ -586,6 +600,12 @@ pub trait ItemHandle: 'static + Send {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<(SharedString, Box<dyn Action>)>;
+    fn handle_tab_context_menu_action(
+        &self,
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool;
     fn can_autosave(&self, cx: &App) -> bool {
         let is_deleted = self.project_entry_ids(cx).is_empty();
         self.is_dirty(cx) && !self.has_conflict(cx) && self.can_save(cx) && !is_deleted
@@ -1207,6 +1227,17 @@ impl<T: Item> ItemHandle for Entity<T> {
     ) -> Vec<(SharedString, Box<dyn Action>)> {
         self.update(cx, |this, cx| {
             this.tab_extra_context_menu_actions(window, cx)
+        })
+    }
+
+    fn handle_tab_context_menu_action(
+        &self,
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.update(cx, |this, cx| {
+            this.handle_tab_context_menu_action(action, window, cx)
         })
     }
 }
