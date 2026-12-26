@@ -4423,7 +4423,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 13] {
+    fn title_bar_section() -> [SettingsPageItem; 17] {
         [
             SettingsPageItem::SectionHeader("Title Bar"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -4569,6 +4569,98 @@ fn window_and_layout_page() -> SettingsPage {
                             .title_bar
                             .get_or_insert_default()
                             .show_sign_in = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Threads Sidebar Toggle",
+                description: "Show the threads sidebar toggle button in the titlebar. Only appears when multi-workspace mode is enabled.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_threads_sidebar_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_threads_sidebar_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_threads_sidebar_toggle = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Left Dock Toggle",
+                description: "Show the left dock toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_left_dock_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_left_dock_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_left_dock_toggle = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Right Dock Toggle",
+                description: "Show the right dock toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_right_dock_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_right_dock_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_right_dock_toggle = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Bottom Dock Toggle",
+                description: "Show the bottom dock toggle button in the titlebar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_bottom_dock_toggle"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .show_bottom_dock_toggle
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .show_bottom_dock_toggle = value;
                     },
                 }),
                 metadata: None,
@@ -5153,7 +5245,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn layout_section() -> [SettingsPageItem; 6] {
+    fn layout_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("Layout"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5165,6 +5257,67 @@ fn window_and_layout_page() -> SettingsPage {
                     pick: |settings_content| settings_content.workspace.bottom_dock_layout.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.workspace.bottom_dock_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Left Dock Panel Buttons",
+                description: "Where to show the left dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.left_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content.dock.as_ref()?.left_panel_buttons.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .left_panel_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Bottom Dock Panel Buttons",
+                description: "Where to show the bottom dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.bottom_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content
+                            .dock
+                            .as_ref()?
+                            .bottom_panel_buttons
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .bottom_panel_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Right Dock Panel Buttons",
+                description: "Where to show the right dock's panel buttons.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock.right_panel_buttons"),
+                    pick: |settings_content| {
+                        settings_content.dock.as_ref()?.right_panel_buttons.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .dock
+                            .get_or_insert_default()
+                            .right_panel_buttons = value;
                     },
                 }),
                 metadata: None,

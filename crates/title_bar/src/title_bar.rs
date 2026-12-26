@@ -55,7 +55,8 @@ use ui::{
 use update_version::UpdateVersion;
 use util::ResultExt;
 use workspace::{
-    AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
+    AccessibleMode, MultiWorkspace, SidebarSide, ToggleWorktreeSecurity, Workspace,
+    dock::DockPosition,
     notifications::{NotifyResultExt, NotifyTaskExt as _},
 };
 
@@ -230,17 +231,43 @@ pub struct TitleBar {
     _diagnostics_subscription: Option<gpui::Subscription>,
 }
 
+#[derive(Copy, Clone, PartialEq)]
+struct TitleBarSettingsSnapshot {
+    title_bar: TitleBarSettings,
+    git_enabled: bool,
+    disable_ai: bool,
+    agent_enabled: bool,
+    sidebar_side: SidebarSide,
+}
+
+impl TitleBarSettingsSnapshot {
+    fn read(cx: &App) -> Self {
+        let agent_settings = AgentSettings::get_global(cx);
+        Self {
+            title_bar: *TitleBarSettings::get_global(cx),
+            git_enabled: ProjectSettings::get_global(cx).git.enabled.status,
+            disable_ai: project::DisableAiSettings::get_global(cx).disable_ai,
+            agent_enabled: agent_settings.enabled,
+            sidebar_side: agent_settings.sidebar_side(),
+        }
+    }
+}
+
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.multi_workspace.is_none() {
-            if let Some(mw) = self
+            if let Some(multi_workspace) = self
                 .workspace
                 .upgrade()
-                .and_then(|ws| ws.read(cx).multi_workspace().cloned())
+                .and_then(|workspace| workspace.read(cx).multi_workspace().cloned())
             {
-                self.multi_workspace = Some(mw.clone());
+                self.multi_workspace = Some(multi_workspace.clone());
+                if let Some(multi_workspace_entity) = multi_workspace.upgrade() {
+                    self._subscriptions
+                        .push(cx.observe(&multi_workspace_entity, |_, _, cx| cx.notify()));
+                }
                 self.platform_titlebar.update(cx, |titlebar, _cx| {
-                    titlebar.set_multi_workspace(mw);
+                    titlebar.set_multi_workspace(multi_workspace);
                 });
             }
         }
@@ -399,6 +426,10 @@ impl Render for TitleBar {
                 .pr_1()
                 .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(self.render_threads_sidebar_toggle_button(cx))
+                .children(self.render_dock_toggle_button(DockPosition::Left, cx))
+                .children(self.render_dock_toggle_button(DockPosition::Bottom, cx))
+                .children(self.render_dock_toggle_button(DockPosition::Right, cx))
                 .child(self.render_call_controls(window, cx))
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())
@@ -516,7 +547,10 @@ impl TitleBar {
             subscriptions.push(cx.subscribe(
                 &workspace_entity,
                 |_, _, event: &workspace::Event, cx| {
-                    if matches!(event, workspace::Event::WorktreeCreationChanged) {
+                    if matches!(
+                        event,
+                        workspace::Event::WorktreeCreationChanged | workspace::Event::ZoomChanged
+                    ) {
                         cx.notify();
                     }
                 },
@@ -527,6 +561,20 @@ impl TitleBar {
             subscriptions.push(cx.subscribe(&trusted_worktrees, |_, _, _, cx| {
                 cx.notify();
             }));
+        }
+        subscriptions.push(cx.observe(workspace.left_dock(), |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(workspace.right_dock(), |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(workspace.bottom_dock(), |_, _, cx| cx.notify()));
+        let mut last_settings = TitleBarSettingsSnapshot::read(cx);
+        subscriptions.push(cx.observe_global::<SettingsStore>(move |_, cx| {
+            let settings = TitleBarSettingsSnapshot::read(cx);
+            if settings != last_settings {
+                last_settings = settings;
+                cx.notify();
+            }
+        }));
+        if let Some(multi_workspace) = multi_workspace.as_ref().and_then(|mw| mw.upgrade()) {
+            subscriptions.push(cx.observe(&multi_workspace, |_, _, cx| cx.notify()));
         }
 
         let update_version = cx.new(|cx| UpdateVersion::new(cx));
@@ -759,6 +807,120 @@ impl TitleBar {
         } else {
             Some(button.into_any_element())
         }
+    }
+
+    fn enabled_multi_workspace(&self, cx: &App) -> Option<Entity<MultiWorkspace>> {
+        self.multi_workspace
+            .as_ref()
+            .and_then(|multi_workspace| multi_workspace.upgrade())
+            .filter(|multi_workspace| multi_workspace.read(cx).multi_workspace_enabled(cx))
+    }
+
+    fn render_threads_sidebar_toggle_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // `show_threads_sidebar_toggle` gates the `"sidebar-toggle"` button;
+        // the left dock toggle has its own `show_left_dock_toggle` setting.
+        if !TitleBarSettings::get_global(cx).show_threads_sidebar_toggle {
+            return None;
+        }
+
+        let multi_workspace = self.enabled_multi_workspace(cx)?;
+        let sidebar_open = multi_workspace.read(cx).sidebar_open();
+        let sidebar_side = multi_workspace.read(cx).sidebar_side(cx);
+        let icon = match (sidebar_side, sidebar_open) {
+            (SidebarSide::Left, true) => IconName::ThreadsSidebarLeftOpen,
+            (SidebarSide::Left, false) => IconName::ThreadsSidebarLeftClosed,
+            (SidebarSide::Right, true) => IconName::ThreadsSidebarRightOpen,
+            (SidebarSide::Right, false) => IconName::ThreadsSidebarRightClosed,
+        };
+        let label = "Toggle Threads Sidebar";
+
+        Some(
+            IconButton::new("sidebar-toggle", icon)
+                .icon_size(IconSize::Small)
+                .toggle_state(sidebar_open)
+                .aria_label(label)
+                .tab_index(0isize)
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action(label, &workspace::ToggleWorkspaceSidebar, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(multi_workspace) = this.enabled_multi_workspace(cx) {
+                        multi_workspace.update(cx, |multi_workspace, cx| {
+                            multi_workspace.toggle_sidebar(window, cx);
+                        });
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn render_dock_toggle_button(
+        &self,
+        position: DockPosition,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let settings = TitleBarSettings::get_global(cx);
+        let (show, id, icon, label) = match position {
+            DockPosition::Left => (
+                settings.show_left_dock_toggle,
+                "left-dock-toggle",
+                IconName::PanelLeft,
+                "Toggle Left Dock",
+            ),
+            DockPosition::Right => (
+                settings.show_right_dock_toggle,
+                "right-dock-toggle",
+                IconName::PanelRight,
+                "Toggle Right Dock",
+            ),
+            DockPosition::Bottom => (
+                settings.show_bottom_dock_toggle,
+                "bottom-dock-toggle",
+                IconName::PanelBottom,
+                "Toggle Bottom Dock",
+            ),
+        };
+        if !show {
+            return None;
+        }
+
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let dock_visible = is_dock_visible(workspace, position, cx);
+        // Disable the toggle when the dock has no enabled panel to show, so
+        // clicking it cannot open an empty dock.
+        let dock_has_panels = workspace
+            .dock_at_position(position)
+            .read(cx)
+            .has_enabled_panel(cx);
+
+        Some(
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .toggle_state(dock_visible)
+                .disabled(!dock_has_panels)
+                .aria_label(label)
+                .tab_index(0isize)
+                .tooltip(move |_, cx| match position {
+                    DockPosition::Left => {
+                        Tooltip::for_action(label, &workspace::ToggleLeftDock, cx)
+                    }
+                    DockPosition::Right => {
+                        Tooltip::for_action(label, &workspace::ToggleRightDock, cx)
+                    }
+                    DockPosition::Bottom => {
+                        Tooltip::for_action(label, &workspace::ToggleBottomDock, cx)
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(workspace) = this.workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.toggle_dock(position, window, cx);
+                        });
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 
     pub fn render_project_host(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1456,6 +1618,14 @@ impl TitleBar {
     }
 }
 
+fn is_dock_visible(workspace: &Workspace, position: DockPosition, cx: &App) -> bool {
+    let other_is_zoomed =
+        workspace.zoomed_item().is_some() && workspace.zoomed_position() != Some(position);
+    let dock = workspace.dock_at_position(position);
+    let dock = dock.read(cx);
+    dock.is_open() && dock.active_panel().is_some() && !other_is_zoomed
+}
+
 fn delta_checkout_identity<'a>(
     worktree_paths: &'a WorktreePaths,
     folder_path: &Path,
@@ -1474,7 +1644,7 @@ mod tests {
     use super::*;
     use fs::Fs as _;
     use gpui::{
-        AnyWindowHandle, Empty, EntityId, SystemWindowTab, SystemWindowTabController,
+        AnyWindowHandle, Empty, EntityId, Modifiers, SystemWindowTab, SystemWindowTabController,
         TestAppContext, VisualTestContext,
     };
     use platform_title_bar::SidebarWindowControls;
@@ -1521,6 +1691,485 @@ mod tests {
 
         set_visibility(None, cx);
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
+    }
+
+    #[gpui::test]
+    async fn test_dock_toggle_buttons_follow_settings(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let draw_title_bar = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_some(),
+            "left dock toggle should render by default"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelRight").is_some(),
+            "right dock toggle should render by default"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelBottom").is_some(),
+            "bottom dock toggle should render by default"
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let title_bar = settings.title_bar.get_or_insert_default();
+                title_bar.show_left_dock_toggle = Some(false);
+                title_bar.show_right_dock_toggle = Some(false);
+                title_bar.show_bottom_dock_toggle = Some(false);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_none(),
+            "show_left_dock_toggle=false should hide the left dock toggle"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelRight").is_none(),
+            "show_right_dock_toggle=false should hide the right dock toggle"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelBottom").is_none(),
+            "show_bottom_dock_toggle=false should hide the bottom dock toggle"
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let title_bar = settings.title_bar.get_or_insert_default();
+                title_bar.show_left_dock_toggle = Some(true);
+                title_bar.show_right_dock_toggle = Some(true);
+                title_bar.show_bottom_dock_toggle = Some(false);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_some(),
+            "left dock toggle should reappear when enabled again"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelRight").is_some(),
+            "right dock toggle should reappear when enabled again"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelBottom").is_none(),
+            "bottom dock toggle should stay hidden while disabled"
+        );
+
+        let right_toggle = cx
+            .debug_bounds("ICON-PanelRight")
+            .expect("right dock toggle should be clickable");
+        cx.simulate_click(right_toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| {
+                workspace.right_dock().read(cx).is_open()
+            }),
+            "clicking the right dock toggle should not open an empty dock"
+        );
+
+        let right_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| workspace::dock::test::TestPanel::new(DockPosition::Right, 0, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        draw_title_bar(cx);
+        let right_toggle = cx
+            .debug_bounds("ICON-PanelRight")
+            .expect("right dock toggle should be clickable");
+        cx.simulate_click(right_toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.right_dock().read(cx).is_open()
+            }),
+            "clicking the right dock toggle should open the dock when it has an enabled panel"
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .title_bar
+                    .get_or_insert_default()
+                    .show_bottom_dock_toggle = Some(true);
+            });
+        });
+        draw_title_bar(cx);
+        let bottom_toggle = cx
+            .debug_bounds("ICON-PanelBottom")
+            .expect("bottom dock toggle should be clickable");
+        cx.simulate_click(bottom_toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| {
+                workspace.bottom_dock().read(cx).is_open()
+            }),
+            "clicking the bottom dock toggle should not open an empty dock"
+        );
+
+        let bottom_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel =
+                cx.new(|cx| workspace::dock::test::TestPanel::new(DockPosition::Bottom, 0, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        draw_title_bar(cx);
+        let bottom_toggle = cx
+            .debug_bounds("ICON-PanelBottom")
+            .expect("bottom dock toggle should be clickable");
+        cx.simulate_click(bottom_toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.bottom_dock().read(cx).is_open()
+            }),
+            "clicking the bottom dock toggle should open the dock when it has an enabled panel"
+        );
+        draw_title_bar(cx);
+        let bottom_toggle = cx
+            .debug_bounds("ICON-PanelBottom")
+            .expect("bottom dock toggle should remain clickable");
+        cx.simulate_click(bottom_toggle.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| {
+                workspace.bottom_dock().read(cx).is_open()
+            }),
+            "clicking the bottom dock toggle again should close the dock"
+        );
+
+        let left_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| workspace::dock::test::TestPanel::new(DockPosition::Left, 0, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            panel
+        });
+        cx.simulate_accessibility_activation();
+        draw_title_bar(cx);
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            is_dock_visible(workspace, DockPosition::Right, cx)
+        }));
+        let a11y_before_zoom = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree should be captured after activation");
+        assert_eq!(
+            aria_toggled_for_label(&a11y_before_zoom, "Toggle Right Dock"),
+            Some(true),
+            "right dock toggle should render toggled on before another dock zooms"
+        );
+        assert_eq!(
+            aria_toggled_for_label(&a11y_before_zoom, "Toggle Left Dock"),
+            Some(true),
+            "left dock toggle should render toggled on when open"
+        );
+
+        let left_dock = workspace.read_with(cx, |workspace, _| workspace.left_dock().clone());
+        let panel_view = AnyView::from(left_panel);
+        cx.update(|window, cx| {
+            left_dock.update(cx, |dock, cx| {
+                dock.set_panel_zoomed(&panel_view, true, window, cx);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            !workspace.read_with(cx, |workspace, cx| {
+                is_dock_visible(workspace, DockPosition::Right, cx)
+            }),
+            "right dock should not report visible while another dock is zoomed"
+        );
+        assert!(
+            workspace.read_with(cx, |workspace, cx| {
+                is_dock_visible(workspace, DockPosition::Left, cx)
+            }),
+            "zoomed left dock should report visible"
+        );
+        let a11y_after_zoom = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree should be captured after zoom");
+        assert_eq!(
+            aria_toggled_for_label(&a11y_after_zoom, "Toggle Right Dock"),
+            Some(false),
+            "right dock toggle should render toggled off while left dock is zoomed"
+        );
+        assert_eq!(
+            aria_toggled_for_label(&a11y_after_zoom, "Toggle Left Dock"),
+            Some(true),
+            "left dock toggle should remain toggled on while zoomed"
+        );
+
+        let single_row_left_y = cx
+            .debug_bounds("ICON-PanelLeft")
+            .expect("left dock toggle should render before enabling menus")
+            .origin
+            .y;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.title_bar.get_or_insert_default().show_menus = Some(true);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(cx.debug_bounds("ICON-PanelLeft").is_some());
+        assert!(cx.debug_bounds("ICON-PanelRight").is_some());
+        assert!(cx.debug_bounds("ICON-PanelBottom").is_some());
+        let menus_shown = cx.update(|_, cx| show_menus(cx));
+        let after_menus_left_y = cx
+            .debug_bounds("ICON-PanelLeft")
+            .expect("left dock toggle should still render with show_menus=true")
+            .origin
+            .y;
+        if menus_shown {
+            assert!(
+                after_menus_left_y > single_row_left_y,
+                "dock toggles should move to the second titlebar row when cross-platform menus are shown"
+            );
+        } else {
+            assert_eq!(
+                after_menus_left_y, single_row_left_y,
+                "dock toggles should stay in the single titlebar row when menus are disabled on this platform"
+            );
+        }
+
+        drop(bottom_panel);
+        drop(right_panel);
+    }
+
+    fn aria_toggled_for_label(a11y_json: &str, label: &str) -> Option<bool> {
+        let needle = format!(r#""label": "{label}""#);
+        let (_, after_label) = a11y_json.split_once(&needle)?;
+        let aria_tail = after_label.split('}').next()?;
+        if aria_tail.contains(r#""toggled": "True""#) {
+            Some(true)
+        } else if aria_tail.contains(r#""toggled": "False""#) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    struct TestSidebar {
+        focus_handle: gpui::FocusHandle,
+    }
+
+    impl gpui::EventEmitter<workspace::SidebarEvent> for TestSidebar {}
+
+    impl Focusable for TestSidebar {
+        fn focus_handle(&self, _cx: &App) -> gpui::FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for TestSidebar {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    impl workspace::Sidebar for TestSidebar {
+        fn width(&self, _cx: &App) -> Pixels {
+            px(240.)
+        }
+
+        fn set_width(&mut self, _width: Option<Pixels>, _cx: &mut Context<Self>) {}
+
+        fn has_notifications(&self, _cx: &App) -> bool {
+            false
+        }
+
+        fn side(&self, cx: &App) -> SidebarSide {
+            AgentSettings::get_global(cx).sidebar_side()
+        }
+    }
+
+    #[gpui::test]
+    async fn test_multi_workspace_toggle_and_agent_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut settings = SettingsStore::test(cx);
+            settings.update_user_settings(cx, |settings| {
+                settings.title_bar.get_or_insert_default().show =
+                    Some(TitleBarVisibility::Always);
+            });
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            command_palette_hooks::init(cx);
+        });
+        let project = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        cx.update(|cx| {
+            let project = project.read(cx);
+            call::init(project.client(), project.user_store(), cx);
+            init(cx);
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let sidebar = cx.new(|cx| TestSidebar {
+                focus_handle: cx.focus_handle(),
+            });
+            multi_workspace.register_sidebar(sidebar, cx);
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let draw_title_bar = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        // Open the sidebar so the status bar hides its own toggle and the
+        // titlebar's icon selector is unambiguous.
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.toggle_sidebar(window, cx);
+        });
+        draw_title_bar(cx);
+
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_some(),
+            "threads sidebar toggle should render when multi-workspace is enabled"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_some(),
+            "left dock toggle should render by default"
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .title_bar
+                    .get_or_insert_default()
+                    .show_threads_sidebar_toggle = Some(false);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_none(),
+            "show_threads_sidebar_toggle=false should hide the threads sidebar toggle"
+        );
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_some(),
+            "show_threads_sidebar_toggle=false should not hide the left dock toggle"
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .title_bar
+                    .get_or_insert_default()
+                    .show_left_dock_toggle = Some(false);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-PanelLeft").is_none(),
+            "show_left_dock_toggle=false should hide the left dock toggle"
+        );
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_none(),
+            "the threads sidebar toggle should stay hidden while its own setting is disabled"
+        );
+        assert!(cx.debug_bounds("ICON-PanelRight").is_some());
+        assert!(cx.debug_bounds("ICON-PanelBottom").is_some());
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let title_bar = settings.title_bar.get_or_insert_default();
+                title_bar.show_threads_sidebar_toggle = Some(true);
+                title_bar.show_left_dock_toggle = Some(true);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_some());
+        assert!(cx.debug_bounds("ICON-PanelLeft").is_some());
+
+        let title_bar = workspace
+            .read_with(cx, |workspace, _| {
+                workspace
+                    .titlebar_item()
+                    .and_then(|item| item.clone().downcast::<TitleBar>().ok())
+            })
+            .expect("title bar should be mounted");
+        let notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let _subscription = workspace.update(cx, |_, cx| {
+            let notifications = notifications.clone();
+            cx.observe(&title_bar, move |_, _, _| {
+                notifications.set(notifications.get() + 1);
+            })
+        });
+
+        let before = notifications.get();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.tab_bar.get_or_insert_default().show = Some(false);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), before);
+
+        let before = notifications.get();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.agent.get_or_insert_default().enabled = Some(false);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(notifications.get() > before);
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_none(),
+            "disabling agent.enabled should hide the threads sidebar toggle"
+        );
+        assert!(cx.debug_bounds("ICON-PanelLeft").is_some());
+
+        let before = notifications.get();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.agent.get_or_insert_default().enabled = Some(true);
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            notifications.get() > before,
+            "re-enabling agent.enabled should notify title bar"
+        );
+        if !multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open()) {
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.toggle_sidebar(window, cx);
+            });
+            draw_title_bar(cx);
+        }
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_some(),
+            "re-enabling agent.enabled should restore the threads sidebar toggle"
+        );
+
+        let before = notifications.get();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .agent
+                    .get_or_insert_default()
+                    .set_threads_sidebar_position(Some(settings::SidebarDockPosition::Right));
+            });
+        });
+        draw_title_bar(cx);
+        assert!(
+            notifications.get() > before,
+            "changing agent.threads_sidebar.position should notify title bar"
+        );
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarRightOpen").is_some(),
+            "threads sidebar toggle icon should flip to right side when open"
+        );
+        assert!(cx.debug_bounds("ICON-ThreadsSidebarLeftOpen").is_none());
+
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.toggle_sidebar(window, cx);
+        });
+        draw_title_bar(cx);
+        assert!(
+            cx.debug_bounds("ICON-ThreadsSidebarRightClosed").is_some(),
+            "threads sidebar toggle icon should flip to right closed icon"
+        );
+        assert!(cx.debug_bounds("ICON-ThreadsSidebarRightOpen").is_none());
+        assert!(cx.debug_bounds("ICON-ThreadsSidebarLeftClosed").is_none());
     }
 
     #[gpui::test]

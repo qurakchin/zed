@@ -1,7 +1,7 @@
 use gpui::{App, Window, WindowButtonLayout};
 use settings::{RegisterSetting, Settings, SettingsContent, TitleBarVisibility};
 
-#[derive(Copy, Clone, Debug, RegisterSetting)]
+#[derive(Copy, Clone, Debug, PartialEq, RegisterSetting)]
 pub struct TitleBarSettings {
     pub show: TitleBarVisibility,
     pub show_branch_status_icon: bool,
@@ -11,6 +11,10 @@ pub struct TitleBarSettings {
     pub show_worktree_name: bool,
     pub show_project_items: bool,
     pub show_sign_in: bool,
+    pub show_threads_sidebar_toggle: bool,
+    pub show_left_dock_toggle: bool,
+    pub show_right_dock_toggle: bool,
+    pub show_bottom_dock_toggle: bool,
     pub show_user_menu: bool,
     pub show_menus: bool,
     pub open_menus_on_hover: bool,
@@ -41,6 +45,10 @@ impl Settings for TitleBarSettings {
             show_worktree_name: content.show_worktree_name.unwrap(),
             show_project_items: content.show_project_items.unwrap(),
             show_sign_in: content.show_sign_in.unwrap(),
+            show_threads_sidebar_toggle: content.show_threads_sidebar_toggle.unwrap(),
+            show_left_dock_toggle: content.show_left_dock_toggle.unwrap(),
+            show_right_dock_toggle: content.show_right_dock_toggle.unwrap(),
+            show_bottom_dock_toggle: content.show_bottom_dock_toggle.unwrap(),
             show_user_menu: content.show_user_menu.unwrap(),
             show_menus: content.show_menus.unwrap(),
             open_menus_on_hover: content.open_menus_on_hover.unwrap(),

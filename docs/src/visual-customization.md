@@ -151,6 +151,10 @@ To disable this behavior use:
     "show_user_picture": true,        // Show/hide user avatar
     "show_user_menu": true,           // Show/hide app user button
     "show_sign_in": true,             // Show/hide sign-in button
+    "show_threads_sidebar_toggle": true, // Show/hide threads sidebar toggle (multi-workspace mode)
+    "show_left_dock_toggle": true,    // Show/hide left dock toggle
+    "show_right_dock_toggle": true,   // Show/hide right dock toggle button
+    "show_bottom_dock_toggle": true,  // Show/hide bottom dock toggle button
     "show_menus": false,              // Show/hide menus
     "open_menus_on_hover": false      // Automatically open menus on hover
   },

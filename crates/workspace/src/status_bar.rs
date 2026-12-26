@@ -56,6 +56,10 @@ pub trait StatusItemView: Render {
     /// that the status bar can show a "Hide Button" entry in its
     /// right-click menu.
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem>;
+
+    fn is_visible(&self, _cx: &App) -> bool {
+        true
+    }
 }
 
 trait StatusItemViewHandle: Send {
@@ -67,6 +71,7 @@ trait StatusItemViewHandle: Send {
         cx: &mut App,
     );
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn is_visible(&self, cx: &App) -> bool;
 }
 
 #[derive(Default)]
@@ -103,6 +108,7 @@ pub struct StatusBar {
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     focus_handle: FocusHandle,
     _observe_active_pane: Subscription,
+    _item_subscriptions: Vec<Subscription>,
 }
 
 impl Focusable for StatusBar {
@@ -199,9 +205,15 @@ impl StatusBar {
                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left,
                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
             )
-            .children(self.left_items.iter().enumerate().map(|(index, item)| {
-                render_hideable_item("status-bar-left", index, item.as_ref(), cx)
-            }))
+            .children(
+                self.left_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.is_visible(cx))
+                    .map(|(index, item)| {
+                        render_hideable_item("status-bar-left", index, item.as_ref(), cx)
+                    }),
+            )
     }
 
     fn render_right_tools(
@@ -218,6 +230,7 @@ impl StatusBar {
                     .iter()
                     .enumerate()
                     .rev()
+                    .filter(|(_, item)| item.is_visible(cx))
                     .map(|(index, item)| {
                         render_hideable_item("status-bar-right", index, item.as_ref(), cx)
                     }),
@@ -338,6 +351,7 @@ impl StatusBar {
             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
                 this.update_active_pane_item(window, cx)
             }),
+            _item_subscriptions: Vec::new(),
         };
         this.update_active_pane_item(window, cx);
         this
@@ -358,6 +372,7 @@ impl StatusBar {
     {
         let active_pane_item = self.active_pane.read(cx).active_item();
         item.set_active_pane_item(active_pane_item.as_deref(), window, cx);
+        self.observe_item_visibility(&item, cx);
 
         self.left_items.push(Box::new(item));
         cx.notify();
@@ -380,9 +395,26 @@ impl StatusBar {
     {
         let active_pane_item = self.active_pane.read(cx).active_item();
         item.set_active_pane_item(active_pane_item.as_deref(), window, cx);
+        self.observe_item_visibility(&item, cx);
 
         self.right_items.push(Box::new(item));
         cx.notify();
+    }
+
+    fn observe_item_visibility<T: 'static + StatusItemView>(
+        &mut self,
+        item: &Entity<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut last_visible = item.read(cx).is_visible(cx);
+        self._item_subscriptions
+            .push(cx.observe(item, move |_, item, cx| {
+                let visible = item.read(cx).is_visible(cx);
+                if visible != last_visible {
+                    last_visible = visible;
+                    cx.notify();
+                }
+            }));
     }
 
     pub fn set_active_pane(
@@ -410,19 +442,30 @@ impl StatusBar {
     /// arrows move between items and stop at the ends (ARIA toolbar semantics);
     /// Tab is still used to leave the toolbar.
     fn move_item_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = window.focused(cx);
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
-        let landed_in_status_bar = window
-            .focused(cx)
-            .is_some_and(|handle| self.focus_handle.contains(&handle, window));
-        if !landed_in_status_bar && let Some(previous) = previous {
-            window.focus(&previous, cx);
-        }
+        move_focus_within_toolbar(&self.focus_handle, forward, window, cx);
         cx.notify();
+    }
+}
+
+/// Moves focus to the next or previous item inside a toolbar, restoring the
+/// previously focused handle if focus navigation would leave the toolbar.
+pub(crate) fn move_focus_within_toolbar(
+    toolbar_focus_handle: &FocusHandle,
+    forward: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let previous = window.focused(cx);
+    if forward {
+        window.focus_next(cx);
+    } else {
+        window.focus_prev(cx);
+    }
+    let landed_in_toolbar = window
+        .focused(cx)
+        .is_some_and(|handle| toolbar_focus_handle.contains(&handle, window));
+    if !landed_in_toolbar && let Some(previous) = previous {
+        window.focus(&previous, cx);
     }
 }
 
@@ -444,6 +487,10 @@ impl<T: StatusItemView> StatusItemViewHandle for Entity<T> {
 
     fn hide_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_setting(cx)
+    }
+
+    fn is_visible(&self, cx: &App) -> bool {
+        self.read(cx).is_visible(cx)
     }
 }
 

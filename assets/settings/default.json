@@ -643,6 +643,15 @@
     "show_user_menu": true,
     // Whether to show the sign in button in the titlebar.
     "show_sign_in": true,
+    // Whether to show the threads sidebar toggle button in the titlebar.
+    // Only appears when multi-workspace mode is enabled.
+    "show_threads_sidebar_toggle": true,
+    // Whether to show the left dock toggle button in the titlebar.
+    "show_left_dock_toggle": true,
+    // Whether to show the right dock toggle button in the titlebar.
+    "show_right_dock_toggle": true,
+    // Whether to show the bottom dock toggle button in the titlebar.
+    "show_bottom_dock_toggle": true,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
     // Whether to open the menus in the titlebar on hover.
@@ -3103,5 +3112,14 @@
     "performance_profiler": {
       "enabled": false,
     },
+  },
+  // Dock-related settings.
+  "dock": {
+    // Where to show the left dock's panel buttons: "status_bar" | "dock_header".
+    "left_panel_buttons": "status_bar",
+    // Where to show the bottom dock's panel buttons: "status_bar" | "dock_header".
+    "bottom_panel_buttons": "status_bar",
+    // Where to show the right dock's panel buttons: "status_bar" | "dock_header".
+    "right_panel_buttons": "status_bar",
   },
 }

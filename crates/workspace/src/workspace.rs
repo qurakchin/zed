@@ -159,9 +159,9 @@ use util::{
 };
 use uuid::Uuid;
 pub use workspace_settings::{
-    AccessibleMode, AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, FocusFollowsMouse,
-    RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
-    closing_last_window_quits_app, observe_accessible_mode,
+    AccessibleMode, AutosaveSetting, BottomDockLayout, DockPanelButtonPosition, DockSettings,
+    EncodingDisplayOptions, FocusFollowsMouse, RestoreOnStartupBehavior, StatusBarSettings,
+    TabBarSettings, WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
 };
 use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
 
@@ -4810,17 +4810,25 @@ impl Workspace {
             self.save_open_dock_positions(cx);
         }
 
+        let mut did_toggle = true;
         let dock = self.dock_at_position(dock_side);
         dock.update(cx, |dock, cx| {
-            dock.set_open(!was_visible, window, cx);
-
-            if dock.active_panel().is_none() {
+            let pending_panel_ix = if !was_visible && dock.active_panel().is_none() {
                 let Some(panel_ix) = dock
                     .first_enabled_panel_idx(cx)
                     .log_with_level(log::Level::Info)
                 else {
+                    did_toggle = false;
                     return;
                 };
+                Some(panel_ix)
+            } else {
+                None
+            };
+
+            dock.set_open(!was_visible, window, cx);
+
+            if let Some(panel_ix) = pending_panel_ix {
                 dock.activate_panel(panel_ix, window, cx);
             }
 
@@ -4839,6 +4847,10 @@ impl Workspace {
                 }
             }
         });
+
+        if !did_toggle {
+            return;
+        }
 
         if reveal_dock {
             self.dismiss_zoomed_items_to_reveal(Some(dock_side), window, cx);
@@ -9366,20 +9378,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = window.focused(cx);
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
-        let landed_in_titlebar = window
-            .focused(cx)
-            .is_some_and(|handle| self.titlebar_focus_handle.contains(&handle, window));
-        // If Tab navigation wandered out of the toolbar, restore the previous
-        // item so the ends of the toolbar act as stops rather than exits.
-        if !landed_in_titlebar && let Some(previous) = previous {
-            window.focus(&previous, cx);
-        }
+        crate::status_bar::move_focus_within_toolbar(
+            &self.titlebar_focus_handle,
+            forward,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -9422,6 +9426,10 @@ impl Workspace {
 
     pub fn zoomed_item(&self) -> Option<&AnyWeakView> {
         self.zoomed.as_ref()
+    }
+
+    pub fn zoomed_position(&self) -> Option<DockPosition> {
+        self.zoomed_position
     }
 
     pub fn activate_next_window(&mut self, cx: &mut Context<Self>) {
