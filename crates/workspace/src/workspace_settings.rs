@@ -5,8 +5,8 @@ use collections::HashMap;
 use gpui::{App, Subscription};
 use serde::Deserialize;
 pub use settings::{
-    AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, InactiveOpacity,
-    PaneSplitDirectionHorizontal, PaneSplitDirectionVertical, RegisterSetting,
+    AutosaveSetting, BottomDockLayout, DockPanelButtonPosition, EncodingDisplayOptions,
+    InactiveOpacity, PaneSplitDirectionHorizontal, PaneSplitDirectionVertical, RegisterSetting,
     RestoreOnStartupBehavior, Settings,
 };
 use settings::{CommandAliasTarget, SettingsStore};
@@ -61,7 +61,7 @@ pub fn closing_last_window_quits_app(_cx: &App) -> bool {
     true
 }
 
-#[derive(Copy, Clone, Deserialize)]
+#[derive(Copy, Clone, PartialEq, Eq, Deserialize)]
 pub struct FocusFollowsMouse {
     pub enabled: bool,
     pub debounce: Duration,
@@ -211,6 +211,24 @@ impl Settings for TabBarSettings {
             show_nav_history_buttons: tab_bar.show_nav_history_buttons.unwrap(),
             show_tab_bar_buttons: tab_bar.show_tab_bar_buttons.unwrap(),
             show_pinned_tabs_in_separate_row: tab_bar.show_pinned_tabs_in_separate_row.unwrap(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, RegisterSetting)]
+pub struct DockSettings {
+    pub left_panel_buttons: DockPanelButtonPosition,
+    pub bottom_panel_buttons: DockPanelButtonPosition,
+    pub right_panel_buttons: DockPanelButtonPosition,
+}
+
+impl Settings for DockSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let dock = content.dock.clone().unwrap();
+        Self {
+            left_panel_buttons: dock.left_panel_buttons.unwrap(),
+            bottom_panel_buttons: dock.bottom_panel_buttons.unwrap(),
+            right_panel_buttons: dock.right_panel_buttons.unwrap(),
         }
     }
 }

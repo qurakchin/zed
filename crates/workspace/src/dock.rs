@@ -1,6 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
+use crate::workspace_settings::DockSettings;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
@@ -8,13 +9,13 @@ use client::proto;
 use db::kvp::KeyValueStore;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, AnyElement, AnyView, App, Axis, Context, Empty, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Render, Role, SharedString, StyleRefinement, Styled, Subscription, WeakEntity,
+    Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore, TerminalDockPosition};
+use settings::{DockPanelButtonPosition, Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
     ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
@@ -29,9 +30,29 @@ pub enum PanelEvent {
     ZoomOut,
     Activate,
     Close,
+    /// Emitted by a panel when metadata affecting the dock header or the
+    /// panel buttons changes (e.g., tab bar settings), so the owning dock can
+    /// re-render without a blanket settings-change refresh.
+    MetadataChanged,
 }
 
 pub use proto::PanelId;
+
+/// Panel-owned content rendered inside a dock header, in the `center` and
+/// `actions` slots. See [`Panel::render_dock_header_content`].
+pub struct DockHeaderContent {
+    /// Stretchy slot between the dock's panel toggle buttons and the actions
+    /// slot, such as the panel's tab bar. Takes the remaining header width;
+    /// implementations that need scrolling should scroll internally.
+    pub center: Option<AnyElement>,
+    /// Fixed-width slot always pinned to the far end of the header, such as
+    /// the panel's action buttons.
+    pub actions: Option<AnyElement>,
+    /// Whether the header should draw its own bottom border. Set to `false`
+    /// when the center slot draws its own bottom border (e.g., a `TabBar`)
+    /// to avoid a double border.
+    pub draw_bottom_border: bool,
+}
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn persistent_name() -> &'static str;
@@ -85,6 +106,22 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn pane(&self) -> Option<Entity<Pane>> {
         None
     }
+    /// Renders the panel-owned content shown in the dock header: the
+    /// `center` slot (such as the panel's tab bar) stretches between the
+    /// dock's panel toggle buttons and the `actions` slot, which is always
+    /// pinned to the far end. Called for panels in every dock position.
+    /// Return `None` to render a plain header with only the toggle buttons.
+    ///
+    /// Rendering happens while the owning `Dock` renders, so implementations
+    /// must be read-only: no `Entity::update`, no `cx.notify()`.
+    fn render_dock_header_content(
+        &self,
+        _position: DockPosition,
+        _window: &Window,
+        _cx: &App,
+    ) -> Option<DockHeaderContent> {
+        None
+    }
     fn remote_id() -> Option<proto::PanelId> {
         None
     }
@@ -112,6 +149,16 @@ pub trait PanelHandle: Send + Sync {
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
+    /// Renders the panel-owned content shown in the dock header. See
+    /// [`Panel::render_dock_header_content`]; must be read-only.
+    fn render_dock_header_content(
+        &self,
+        _position: DockPosition,
+        _window: &Window,
+        _cx: &App,
+    ) -> Option<DockHeaderContent> {
+        None
+    }
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels>;
     fn initial_size_state(&self, window: &Window, cx: &App) -> PanelSizeState;
@@ -189,6 +236,16 @@ where
 
     fn pane(&self, cx: &App) -> Option<Entity<Pane>> {
         self.read(cx).pane()
+    }
+
+    fn render_dock_header_content(
+        &self,
+        position: DockPosition,
+        window: &Window,
+        cx: &App,
+    ) -> Option<DockHeaderContent> {
+        self.read(cx)
+            .render_dock_header_content(position, window, cx)
     }
 
     fn remote_id(&self) -> Option<PanelId> {
@@ -279,10 +336,11 @@ pub struct Dock {
     is_open: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
+    header_focus_handle: FocusHandle,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 enum DockRestoreState {
@@ -372,9 +430,31 @@ pub struct PanelSizeState {
     pub flex: Option<f32>,
 }
 
+/// Snapshot of the metadata a panel's toggle button renders (`icon`,
+/// `icon_tooltip`, `icon_label`). Stored per panel entry so the dock can tell
+/// whether a settings change actually affects what its header renders, and
+/// refresh only then.
+#[derive(Clone, PartialEq)]
+struct PanelIconMetadata {
+    icon: Option<ui::IconName>,
+    tooltip: Option<&'static str>,
+    label: Option<String>,
+}
+
+impl PanelIconMetadata {
+    fn of(panel: &dyn PanelHandle, window: &Window, cx: &App) -> Self {
+        Self {
+            icon: panel.icon(window, cx),
+            tooltip: panel.icon_tooltip(window, cx),
+            label: panel.icon_label(window, cx),
+        }
+    }
+}
+
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
+    icon_metadata: PanelIconMetadata,
     _subscriptions: [Subscription; 4],
 }
 
@@ -423,6 +503,7 @@ impl Dock {
         let focus_handle = cx.focus_handle();
         let workspace = cx.entity();
         let dock = cx.new(|cx| {
+            let header_focus_handle = cx.focus_handle();
             let focus_subscription =
                 cx.on_focus(&focus_handle, window, |dock: &mut Dock, window, cx| {
                     if let Some(active_entry) = dock.active_panel_entry() {
@@ -435,7 +516,25 @@ impl Dock {
             let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
                 if matches!(e, Event::ZoomChanged) {
                     let is_zoomed = workspace.read(cx).zoomed.is_some();
-                    dock.zoom_layer_open = is_zoomed;
+                    if dock.zoom_layer_open != is_zoomed {
+                        dock.zoom_layer_open = is_zoomed;
+                        cx.notify();
+                    }
+                }
+            });
+            let mut last_placement = panel_button_placement(position, cx);
+            let mut last_focus_follows_mouse = WorkspaceSettings::get_global(cx).focus_follows_mouse;
+            let settings_subscription = cx.observe_global::<SettingsStore>(move |_, cx| {
+                let placement = panel_button_placement(position, cx);
+                let focus_follows_mouse = WorkspaceSettings::get_global(cx).focus_follows_mouse;
+                if should_notify_dock_on_settings_change(
+                    last_placement,
+                    placement,
+                    focus_follows_mouse != last_focus_follows_mouse,
+                ) {
+                    last_placement = placement;
+                    last_focus_follows_mouse = focus_follows_mouse;
+                    cx.notify();
                 }
             });
             Self {
@@ -445,7 +544,12 @@ impl Dock {
                 active_panel_index: None,
                 is_open: false,
                 focus_handle: focus_handle.clone(),
-                _subscriptions: [focus_subscription, zoom_subscription],
+                header_focus_handle,
+                _subscriptions: vec![
+                    focus_subscription,
+                    zoom_subscription,
+                    settings_subscription,
+                ],
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
@@ -480,9 +584,14 @@ impl Dock {
                 && let Some(panel) = dock.read(cx).active_panel()
                 && panel.is_zoomed(window, cx)
             {
-                workspace.zoomed = Some(panel.to_any().downgrade());
-                workspace.zoomed_position = Some(position);
-                cx.emit(Event::ZoomChanged);
+                let next_zoomed = panel.to_any().downgrade();
+                if workspace.zoomed.as_ref() != Some(&next_zoomed)
+                    || workspace.zoomed_position != Some(position)
+                {
+                    workspace.zoomed = Some(next_zoomed);
+                    workspace.zoomed_position = Some(position);
+                    cx.emit(Event::ZoomChanged);
+                }
                 return;
             }
             if workspace.zoomed_position == Some(position) {
@@ -492,6 +601,34 @@ impl Dock {
             }
         })
         .detach();
+
+        // Panels render their toggle buttons from settings-backed metadata
+        // (`icon`, `icon_tooltip`, `icon_label`). Panels that observe their own
+        // button settings refresh the dock through the `cx.observe` subscription
+        // added in `add_panel`, but not every panel does; keep a metadata
+        // snapshot per entry so a dock refreshes when — and only when — what
+        // its header actually renders changed.
+        dock.update(cx, |dock, cx| {
+            let subscription =
+                cx.observe_global_in::<SettingsStore>(window, move |dock, window, cx| {
+                    let mut metadata_changed = false;
+                    for entry in dock.panel_entries.iter_mut() {
+                        let next = PanelIconMetadata::of(entry.panel.as_ref(), window, cx);
+                        if next != entry.icon_metadata {
+                            entry.icon_metadata = next;
+                            metadata_changed = true;
+                        }
+                    }
+                    if metadata_changed
+                        && dock.is_open
+                        && panel_button_placement(position, cx)
+                            == DockPanelButtonPosition::DockHeader
+                    {
+                        cx.notify();
+                    }
+                });
+            dock._subscriptions.push(subscription);
+        });
 
         dock
     }
@@ -549,6 +686,12 @@ impl Dock {
                     self.position.label()
                 )
             })
+    }
+
+    /// Whether any panel in this dock is enabled. Used to disable titlebar
+    /// dock toggle buttons when there is nothing to show.
+    pub fn has_enabled_panel(&self, cx: &App) -> bool {
+        self.panel_entries.iter().any(|entry| entry.panel.enabled(cx))
     }
 
     fn active_panel_entry(&self) -> Option<&PanelEntry> {
@@ -767,6 +910,9 @@ impl Dock {
                             this.set_open(false, window, cx);
                         }
                     }
+                    PanelEvent::MetadataChanged => {
+                        cx.notify();
+                    }
                 },
             ),
         ];
@@ -800,6 +946,7 @@ impl Dock {
             PanelEntry {
                 panel: Arc::new(panel.clone()),
                 size_state,
+                icon_metadata: PanelIconMetadata::of(&panel, window, cx),
                 _subscriptions: subscriptions,
             },
         );
@@ -1257,13 +1404,27 @@ impl Dock {
             .flatten()
             .and_then(|json| serde_json::from_str::<PanelSizeState>(&json).log_err())
     }
+
+    fn move_header_item_focus(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::status_bar::move_focus_within_toolbar(&self.header_focus_handle, forward, window, cx);
+        cx.notify();
+    }
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let header_enabled =
+                panel_button_placement(position, cx) == DockPanelButtonPosition::DockHeader;
+            let header =
+                header_enabled.then(|| render_dock_header(self, cx.entity(), position, window, cx));
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
@@ -1323,7 +1484,7 @@ impl Render for Dock {
                 }
             };
 
-            div()
+            let mut root = div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
@@ -1332,38 +1493,53 @@ impl Render for Dock {
                 .bg(cx.theme().colors().panel_background)
                 .border_color(cx.theme().colors().border)
                 .overflow_hidden()
-                .map(|this| match self.position().axis() {
+                .map(|this| match (header_enabled, self.position().axis()) {
                     // Width and height are always set on the workspace wrapper in
                     // render_dock, so fill whatever space the wrapper provides.
-                    Axis::Horizontal => this.w_full().h_full().flex_row(),
-                    Axis::Vertical => this.h_full().w_full().flex_col(),
+                    (true, _) | (false, Axis::Vertical) => this.w_full().h_full().flex_col(),
+                    (false, Axis::Horizontal) => this.w_full().h_full().flex_row(),
                 })
                 .map(|this| match self.position() {
                     DockPosition::Left => this.border_r_1(),
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),
-                })
-                .child(
+                });
+
+            if let Some(header) = header {
+                root = root.child(header);
+            }
+
+            root = root.child({
+                let panel_content = || {
+                    entry
+                        .panel
+                        .to_any()
+                        .cached(StyleRefinement::default().v_flex().size_full())
+                };
+                if header_enabled {
+                    // With a header the dock root is always a column flex
+                    // container, so the panel wrapper's main axis is vertical.
+                    div().flex_1().min_h_0().child(panel_content())
+                } else {
                     div()
-                        .map(|this| match self.position().axis() {
+                        .map(|this| match position.axis() {
                             Axis::Horizontal => this.w_full().h_full(),
                             Axis::Vertical => this.h_full().w_full(),
                         })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
-                )
-                .when(self.resizable(cx), |this| {
-                    this.child(create_resize_handle())
-                })
+                        .child(panel_content())
+                }
+            });
+
+            root.when(self.resizable(cx), |this| {
+                this.child(create_resize_handle())
+            })
+            .into_any_element()
         } else {
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
+                .into_any_element()
         }
     }
 }
@@ -1379,200 +1555,409 @@ impl PanelButtons {
     }
 }
 
+fn panel_button_placement(position: DockPosition, cx: &App) -> DockPanelButtonPosition {
+    let settings = DockSettings::get_global(cx);
+    match position {
+        DockPosition::Left => settings.left_panel_buttons,
+        DockPosition::Bottom => settings.bottom_panel_buttons,
+        DockPosition::Right => settings.right_panel_buttons,
+    }
+}
+
+fn should_notify_dock_on_settings_change(
+    last_placement: DockPanelButtonPosition,
+    placement: DockPanelButtonPosition,
+    focus_follows_mouse_changed: bool,
+) -> bool {
+    // In DockHeader mode, panels push their own metadata changes through
+    // `PanelEvent::MetadataChanged`, so unrelated settings changes no longer
+    // need to refresh the dock.
+    placement != last_placement || focus_follows_mouse_changed
+}
+
+/// Panel buttons render in the status bar only when the configured placement
+/// is [`DockPanelButtonPosition::StatusBar`]. [`DockPanelButtonPosition::DockHeader`]
+/// never falls back to the status bar.
+fn should_render_panel_buttons_in_status_bar(placement: DockPanelButtonPosition) -> bool {
+    placement == DockPanelButtonPosition::StatusBar
+}
+
+fn panel_menu_anchor_and_attach(
+    placement: DockPanelButtonPosition,
+    dock_position: DockPosition,
+) -> (Anchor, Anchor) {
+    match (placement, dock_position) {
+        (DockPanelButtonPosition::StatusBar, DockPosition::Left) => {
+            (Anchor::BottomLeft, Anchor::TopLeft)
+        }
+        (DockPanelButtonPosition::StatusBar, DockPosition::Bottom | DockPosition::Right) => {
+            (Anchor::BottomRight, Anchor::TopRight)
+        }
+        (DockPanelButtonPosition::DockHeader, DockPosition::Left) => {
+            (Anchor::TopLeft, Anchor::BottomLeft)
+        }
+        (DockPanelButtonPosition::DockHeader, DockPosition::Right) => {
+            (Anchor::TopRight, Anchor::BottomRight)
+        }
+        (DockPanelButtonPosition::DockHeader, DockPosition::Bottom) => {
+            (Anchor::BottomLeft, Anchor::TopLeft)
+        }
+    }
+}
+
+/// Builds a dock's panel buttons for `placement`.
+///
+/// Takes the [`Dock`] by reference instead of reading it from `cx`, so it can be
+/// called from `Dock::render` without re-entering the entity being rendered.
+fn render_dock_panel_buttons(
+    dock: &Dock,
+    dock_entity: Entity<Dock>,
+    placement: DockPanelButtonPosition,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let active_index = dock.active_panel_index;
+    let is_open = dock.is_open;
+    let dock_position = dock.position;
+
+    let (menu_anchor, menu_attach) = panel_menu_anchor_and_attach(placement, dock_position);
+
+    // Only offer "hide from status bar" when the buttons actually live in the
+    // status bar; in DockHeader mode there is no status-bar entry to hide.
+    let show_hide_entry = placement == DockPanelButtonPosition::StatusBar;
+
+    let workspace = dock.workspace.clone();
+    let mut buttons: Vec<_> = dock
+        .panel_entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let icon = entry.panel.icon(window, cx)?;
+            let icon_tooltip = entry
+                .panel
+                .icon_tooltip(window, cx)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("can't render a panel button without an icon tooltip")
+                })
+                .log_err()?;
+            let name = entry.panel.persistent_name();
+            let panel = entry.panel.clone();
+            let supports_flexible = panel.supports_flexible_size(cx);
+            let currently_flexible = panel.has_flexible_size(window, cx);
+            let dock_for_menu = dock_entity.clone();
+            let workspace_for_menu = workspace.clone();
+
+            let is_active_button = Some(i) == active_index && is_open;
+            let (action, tooltip) = if is_active_button {
+                let action = dock.toggle_action();
+
+                let tooltip: SharedString = format!("Close {} Dock", dock.position.label()).into();
+
+                (action, tooltip)
+            } else {
+                let action = entry.panel.toggle_action(window, cx);
+
+                (action, icon_tooltip.into())
+            };
+
+            let focus_handle = dock.panel_button_focus_handle(window, cx);
+            let icon_label = entry.panel.icon_label(window, cx);
+
+            Some(
+                right_click_menu(name)
+                    .menu(move |window, cx| {
+                        const POSITIONS: [DockPosition; 3] = [
+                            DockPosition::Left,
+                            DockPosition::Right,
+                            DockPosition::Bottom,
+                        ];
+
+                        let panel_hide = show_hide_entry
+                            .then(|| panel.hide_button_setting(cx))
+                            .flatten();
+                        ContextMenu::build(window, cx, |mut menu, _, cx| {
+                            let mut has_position_entries = false;
+                            for position in POSITIONS {
+                                if panel.position_is_valid(position, cx) {
+                                    let is_current = position == dock_position;
+                                    let panel = panel.clone();
+                                    menu = menu.toggleable_entry(
+                                        format!("Dock {}", position.label()),
+                                        is_current,
+                                        IconPosition::Start,
+                                        None,
+                                        move |window, cx| {
+                                            if !is_current {
+                                                panel.set_position(position, window, cx);
+                                            }
+                                        },
+                                    );
+                                    has_position_entries = true;
+                                }
+                            }
+                            if supports_flexible {
+                                if has_position_entries {
+                                    menu = menu.separator();
+                                }
+                                let panel_for_flex = panel.clone();
+                                let dock_for_flex = dock_for_menu.clone();
+                                let workspace_for_flex = workspace_for_menu.clone();
+                                menu = menu.toggleable_entry(
+                                    "Flex Width",
+                                    currently_flexible,
+                                    IconPosition::Start,
+                                    None,
+                                    move |window, cx| {
+                                        if !currently_flexible {
+                                            if let Some(ws) = workspace_for_flex.upgrade() {
+                                                ws.update(cx, |workspace, cx| {
+                                                    workspace.toggle_dock_panel_flexible_size(
+                                                        &dock_for_flex,
+                                                        panel_for_flex.as_ref(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    },
+                                );
+                                let panel_for_fixed = panel.clone();
+                                let dock_for_fixed = dock_for_menu.clone();
+                                let workspace_for_fixed = workspace_for_menu.clone();
+                                menu = menu.toggleable_entry(
+                                    "Fixed Width",
+                                    !currently_flexible,
+                                    IconPosition::Start,
+                                    None,
+                                    move |window, cx| {
+                                        if currently_flexible {
+                                            if let Some(ws) = workspace_for_fixed.upgrade() {
+                                                ws.update(cx, |workspace, cx| {
+                                                    workspace.toggle_dock_panel_flexible_size(
+                                                        &dock_for_fixed,
+                                                        panel_for_fixed.as_ref(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            if let Some(hide) = panel_hide {
+                                menu = crate::status_bar::add_hide_button_entry(
+                                    menu.separator(),
+                                    hide,
+                                );
+                            }
+                            menu
+                        })
+                    })
+                    .anchor(menu_anchor)
+                    .attach(menu_attach)
+                    .trigger(move |is_active, _window, _cx| {
+                        // Include active state in element ID to invalidate the cached
+                        // tooltip when panel state changes (e.g., via keyboard shortcut)
+                        let button = IconButton::new((name, is_active_button as u64), icon)
+                            .icon_size(IconSize::Small)
+                            .toggle_state(is_active_button)
+                            .tab_index(0isize)
+                            .aria_label(icon_tooltip)
+                            .on_click({
+                                let action = action.boxed_clone();
+                                move |_, window, cx| {
+                                    window.focus(&focus_handle, cx);
+                                    window.dispatch_action(action.boxed_clone(), cx)
+                                }
+                            })
+                            .when(!is_active, |this| {
+                                this.tooltip(move |_window, cx| {
+                                    Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                })
+                            });
+
+                        div().relative().flex_none().child(button).when_some(
+                            icon_label
+                                .clone()
+                                .filter(|_| !is_active_button)
+                                .and_then(|label| label.parse::<usize>().ok()),
+                            |this, count| this.child(CountBadge::new(count)),
+                        )
+                    }),
+            )
+        })
+        .collect();
+
+    if dock_position == DockPosition::Right {
+        buttons.reverse();
+    }
+
+    match placement {
+        DockPanelButtonPosition::StatusBar => {
+            let has_buttons = !buttons.is_empty();
+            h_flex()
+                .gap_1()
+                .when(
+                    has_buttons
+                        && (dock_position == DockPosition::Bottom
+                            || dock_position == DockPosition::Right),
+                    |this| this.child(Divider::vertical().color(DividerColor::Border)),
+                )
+                .children(buttons)
+                .when(has_buttons && dock_position == DockPosition::Left, |this| {
+                    this.child(Divider::vertical().color(DividerColor::Border))
+                })
+                .into_any_element()
+        }
+        DockPanelButtonPosition::DockHeader => h_flex()
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .children(buttons)
+            .into_any_element(),
+    }
+}
+
+fn render_dock_header(
+    dock: &Dock,
+    dock_entity: Entity<Dock>,
+    position: DockPosition,
+    window: &mut Window,
+    cx: &mut Context<Dock>,
+) -> AnyElement {
+    let buttons = render_dock_panel_buttons(
+        dock,
+        dock_entity,
+        DockPanelButtonPosition::DockHeader,
+        window,
+        cx,
+    );
+    let content = dock_header_content(dock, position, window, cx);
+    let header_focus_handle = dock.header_focus_handle.clone();
+    let (header_id, header_label) = match position {
+        DockPosition::Left => ("left-dock-header", "Left dock header"),
+        DockPosition::Right => ("right-dock-header", "Right dock header"),
+        DockPosition::Bottom => ("bottom-dock-header", "Bottom dock header"),
+    };
+    let draw_bottom_border = content
+        .as_ref()
+        .map_or(true, |content| content.draw_bottom_border);
+
+    let mut header = h_flex()
+        .id(header_id)
+        .track_focus(&header_focus_handle)
+        .role(Role::Toolbar)
+        .aria_label(header_label)
+        .tab_group()
+        .on_key_down(
+            cx.listener(|dock, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                // Arrow keys belong to the focused editor while renaming a tab
+                // inline (or navigating text); don't hijack them for header
+                // navigation while an editor is in the context stack.
+                if window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("Editor"))
+                {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "right" => {
+                        dock.move_header_item_focus(true, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "left" => {
+                        dock.move_header_item_focus(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }),
+        )
+        .w_full()
+        .flex_none()
+        .h(ui::Tab::container_height(cx))
+        .items_center()
+        .when(position == DockPosition::Right, |this| this.justify_end())
+        .px_1()
+        .border_color(cx.theme().colors().border)
+        .when(draw_bottom_border, |this| this.border_b_1())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_none()
+                .h_full()
+                .when(!draw_bottom_border, |this| {
+                    this.border_b_1().border_color(cx.theme().colors().border)
+                })
+                .child(buttons),
+        );
+
+    if let Some(content) = content {
+        let has_center = content.center.is_some();
+        if let Some(center) = content.center {
+            header = header.child(
+                div()
+                    .id("dock-header-tab-bar")
+                    .flex_1()
+                    .min_w_0()
+                    .child(center),
+            );
+        }
+        if let Some(actions) = content.actions {
+            // Without a center slot, the actions still need to pin to the
+            // right edge of the header, so let them expand and justify end.
+            let mut actions_container = div()
+                .id("dock-header-actions")
+                .flex()
+                .items_center()
+                .h_full()
+                .when(!draw_bottom_border, |this| {
+                    this.border_b_1().border_color(cx.theme().colors().border)
+                });
+            if has_center {
+                actions_container = actions_container.flex_none();
+            } else {
+                actions_container = actions_container.flex_1().justify_end();
+            }
+            header = header.child(actions_container.child(actions));
+        }
+    }
+
+    header.into_any_element()
+}
+
+/// The active panel's dock header content, rendered for every dock position.
+fn dock_header_content(
+    dock: &Dock,
+    position: DockPosition,
+    window: &Window,
+    cx: &App,
+) -> Option<DockHeaderContent> {
+    dock.active_panel_entry()
+        .and_then(|entry| entry.panel.render_dock_header_content(position, window, cx))
+}
+
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
-        let active_index = dock.active_panel_index;
-        let is_open = dock.is_open;
-        let dock_position = dock.position;
-
-        let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
-        };
-
-        let dock_entity = self.dock.clone();
-        let workspace = dock.workspace.clone();
-        let mut buttons: Vec<_> = dock
-            .panel_entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                let icon = entry.panel.icon(window, cx)?;
-                let icon_tooltip = entry
-                    .panel
-                    .icon_tooltip(window, cx)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("can't render a panel button without an icon tooltip")
-                    })
-                    .log_err()?;
-                let name = entry.panel.persistent_name();
-                let panel = entry.panel.clone();
-                let supports_flexible = panel.supports_flexible_size(cx);
-                let currently_flexible = panel.has_flexible_size(window, cx);
-                let dock_for_menu = dock_entity.clone();
-                let workspace_for_menu = workspace.clone();
-
-                let is_active_button = Some(i) == active_index && is_open;
-                let (action, tooltip) = if is_active_button {
-                    let action = dock.toggle_action();
-
-                    let tooltip: SharedString =
-                        format!("Close {} Dock", dock.position.label()).into();
-
-                    (action, tooltip)
-                } else {
-                    let action = entry.panel.toggle_action(window, cx);
-
-                    (action, icon_tooltip.into())
-                };
-
-                let focus_handle = dock.panel_button_focus_handle(window, cx);
-                let icon_label = entry.panel.icon_label(window, cx);
-
-                Some(
-                    right_click_menu(name)
-                        .menu(move |window, cx| {
-                            const POSITIONS: [DockPosition; 3] = [
-                                DockPosition::Left,
-                                DockPosition::Right,
-                                DockPosition::Bottom,
-                            ];
-
-                            let panel_hide = panel.hide_button_setting(cx);
-                            ContextMenu::build(window, cx, |mut menu, _, cx| {
-                                let mut has_position_entries = false;
-                                for position in POSITIONS {
-                                    if panel.position_is_valid(position, cx) {
-                                        let is_current = position == dock_position;
-                                        let panel = panel.clone();
-                                        menu = menu.toggleable_entry(
-                                            format!("Dock {}", position.label()),
-                                            is_current,
-                                            IconPosition::Start,
-                                            None,
-                                            move |window, cx| {
-                                                if !is_current {
-                                                    panel.set_position(position, window, cx);
-                                                }
-                                            },
-                                        );
-                                        has_position_entries = true;
-                                    }
-                                }
-                                if supports_flexible {
-                                    if has_position_entries {
-                                        menu = menu.separator();
-                                    }
-                                    let panel_for_flex = panel.clone();
-                                    let dock_for_flex = dock_for_menu.clone();
-                                    let workspace_for_flex = workspace_for_menu.clone();
-                                    menu = menu.toggleable_entry(
-                                        "Flex Width",
-                                        currently_flexible,
-                                        IconPosition::Start,
-                                        None,
-                                        move |window, cx| {
-                                            if !currently_flexible {
-                                                if let Some(ws) = workspace_for_flex.upgrade() {
-                                                    ws.update(cx, |workspace, cx| {
-                                                        workspace.toggle_dock_panel_flexible_size(
-                                                            &dock_for_flex,
-                                                            panel_for_flex.as_ref(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }
-                                        },
-                                    );
-                                    let panel_for_fixed = panel.clone();
-                                    let dock_for_fixed = dock_for_menu.clone();
-                                    let workspace_for_fixed = workspace_for_menu.clone();
-                                    menu = menu.toggleable_entry(
-                                        "Fixed Width",
-                                        !currently_flexible,
-                                        IconPosition::Start,
-                                        None,
-                                        move |window, cx| {
-                                            if currently_flexible {
-                                                if let Some(ws) = workspace_for_fixed.upgrade() {
-                                                    ws.update(cx, |workspace, cx| {
-                                                        workspace.toggle_dock_panel_flexible_size(
-                                                            &dock_for_fixed,
-                                                            panel_for_fixed.as_ref(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }
-                                        },
-                                    );
-                                }
-                                if let Some(hide) = panel_hide {
-                                    menu = crate::status_bar::add_hide_button_entry(
-                                        menu.separator(),
-                                        hide,
-                                    );
-                                }
-                                menu
-                            })
-                        })
-                        .anchor(menu_anchor)
-                        .attach(menu_attach)
-                        .trigger(move |is_active, _window, _cx| {
-                            // Include active state in element ID to invalidate the cached
-                            // tooltip when panel state changes (e.g., via keyboard shortcut)
-                            let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Small)
-                                .toggle_state(is_active_button)
-                                .tab_index(0isize)
-                                .aria_label(icon_tooltip)
-                                .on_click({
-                                    let action = action.boxed_clone();
-                                    move |_, window, cx| {
-                                        window.focus(&focus_handle, cx);
-                                        window.dispatch_action(action.boxed_clone(), cx)
-                                    }
-                                })
-                                .when(!is_active, |this| {
-                                    this.tooltip(move |_window, cx| {
-                                        Tooltip::for_action(tooltip.clone(), &*action, cx)
-                                    })
-                                });
-
-                            div().relative().child(button).when_some(
-                                icon_label
-                                    .clone()
-                                    .filter(|_| !is_active_button)
-                                    .and_then(|label| label.parse::<usize>().ok()),
-                                |this, count| this.child(CountBadge::new(count)),
-                            )
-                        }),
-                )
-            })
-            .collect();
-
-        if dock_position == DockPosition::Right {
-            buttons.reverse();
+        if !should_render_panel_buttons_in_status_bar(panel_button_placement(dock.position, cx)) {
+            return Empty.into_any_element();
         }
 
-        let has_buttons = !buttons.is_empty();
-
-        h_flex()
-            .gap_1()
-            .when(
-                has_buttons
-                    && (dock.position == DockPosition::Bottom
-                        || dock.position == DockPosition::Right),
-                |this| this.child(Divider::vertical().color(DividerColor::Border)),
-            )
-            .children(buttons)
-            .when(has_buttons && dock.position == DockPosition::Left, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
-            })
+        render_dock_panel_buttons(
+            dock,
+            self.dock.clone(),
+            DockPanelButtonPosition::StatusBar,
+            window,
+            cx,
+        )
     }
 }
 
@@ -1590,6 +1975,12 @@ impl StatusItemView for PanelButtons {
         // Panel buttons are hidden on a per-panel basis through each panel
         // button's own context menu.
         None
+    }
+
+    fn is_visible(&self, cx: &App) -> bool {
+        let dock = self.dock.read(cx);
+        !dock.panel_entries.is_empty()
+            && should_render_panel_buttons_in_status_bar(panel_button_placement(dock.position, cx))
     }
 }
 
@@ -1760,5 +2151,583 @@ pub mod test {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
             self.focus_handle.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use settings::DockPanelButtonPosition;
+
+    #[gpui::test]
+    fn test_panel_button_placement_reads_each_dock_setting(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        cx.update(|cx| {
+            assert_eq!(
+                panel_button_placement(DockPosition::Left, cx),
+                DockPanelButtonPosition::StatusBar
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Right, cx),
+                DockPanelButtonPosition::StatusBar
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Bottom, cx),
+                DockPanelButtonPosition::StatusBar
+            );
+        });
+
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.dock.get_or_insert_default().right_panel_buttons =
+                        Some(DockPanelButtonPosition::DockHeader);
+                });
+            });
+        });
+
+        cx.update(|cx| {
+            assert_eq!(
+                panel_button_placement(DockPosition::Left, cx),
+                DockPanelButtonPosition::StatusBar
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Right, cx),
+                DockPanelButtonPosition::DockHeader
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Bottom, cx),
+                DockPanelButtonPosition::StatusBar
+            );
+        });
+
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let dock = settings.dock.get_or_insert_default();
+                    dock.left_panel_buttons = Some(DockPanelButtonPosition::DockHeader);
+                    dock.bottom_panel_buttons = Some(DockPanelButtonPosition::DockHeader);
+                });
+            });
+        });
+
+        cx.update(|cx| {
+            assert_eq!(
+                panel_button_placement(DockPosition::Left, cx),
+                DockPanelButtonPosition::DockHeader
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Right, cx),
+                DockPanelButtonPosition::DockHeader
+            );
+            assert_eq!(
+                panel_button_placement(DockPosition::Bottom, cx),
+                DockPanelButtonPosition::DockHeader
+            );
+        });
+    }
+
+    #[test]
+    fn test_should_notify_dock_on_settings_change() {
+        assert!(!should_notify_dock_on_settings_change(
+            DockPanelButtonPosition::StatusBar,
+            DockPanelButtonPosition::StatusBar,
+            false,
+        ));
+        assert!(should_notify_dock_on_settings_change(
+            DockPanelButtonPosition::StatusBar,
+            DockPanelButtonPosition::StatusBar,
+            true,
+        ));
+        assert!(should_notify_dock_on_settings_change(
+            DockPanelButtonPosition::StatusBar,
+            DockPanelButtonPosition::DockHeader,
+            false,
+        ));
+        assert!(should_notify_dock_on_settings_change(
+            DockPanelButtonPosition::DockHeader,
+            DockPanelButtonPosition::StatusBar,
+            false,
+        ));
+        assert!(
+            !should_notify_dock_on_settings_change(
+                DockPanelButtonPosition::DockHeader,
+                DockPanelButtonPosition::DockHeader,
+                false,
+            ),
+            "unrelated settings changes must not refresh a dock in DockHeader mode"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dock_header_notifies_on_settings_change(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.run_until_parked();
+
+        let bottom_notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let left_notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let _subscriptions = workspace.update(cx, |workspace, cx| {
+            let bottom_dock = workspace.bottom_dock().clone();
+            let left_dock = workspace.left_dock().clone();
+            let bottom_notifications = bottom_notifications.clone();
+            let left_notifications = left_notifications.clone();
+            vec![
+                cx.observe(&bottom_dock, move |_, _, _| {
+                    bottom_notifications.set(bottom_notifications.get() + 1);
+                }),
+                cx.observe(&left_dock, move |_, _, _| {
+                    left_notifications.set(left_notifications.get() + 1);
+                }),
+            ]
+        });
+
+        let update_unrelated_setting = |show: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.tab_bar.get_or_insert_default().show = Some(show);
+                });
+            });
+            cx.run_until_parked();
+        };
+
+        let before_bottom = bottom_notifications.get();
+        let before_left = left_notifications.get();
+        update_unrelated_setting(false, cx);
+        assert_eq!(bottom_notifications.get(), before_bottom);
+        assert_eq!(left_notifications.get(), before_left);
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(DockPanelButtonPosition::DockHeader);
+            });
+        });
+        cx.run_until_parked();
+        assert!(bottom_notifications.get() > before_bottom);
+        assert_eq!(left_notifications.get(), before_left);
+
+        let before_bottom = bottom_notifications.get();
+        update_unrelated_setting(true, cx);
+        assert_eq!(
+            bottom_notifications.get(),
+            before_bottom,
+            "unrelated settings changes must not refresh a dock in DockHeader mode; \
+             panels push `PanelEvent::MetadataChanged` instead"
+        );
+        assert_eq!(left_notifications.get(), before_left);
+
+        let before_bottom = bottom_notifications.get();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(DockPanelButtonPosition::StatusBar);
+            });
+        });
+        cx.run_until_parked();
+        assert!(bottom_notifications.get() > before_bottom);
+
+        let before_bottom = bottom_notifications.get();
+        update_unrelated_setting(false, cx);
+        assert_eq!(bottom_notifications.get(), before_bottom);
+        assert_eq!(left_notifications.get(), before_left);
+    }
+
+    #[test]
+    fn test_should_render_panel_buttons_in_status_bar() {
+        assert!(should_render_panel_buttons_in_status_bar(
+            DockPanelButtonPosition::StatusBar
+        ));
+        assert!(
+            !should_render_panel_buttons_in_status_bar(DockPanelButtonPosition::DockHeader),
+            "DockHeader placement must never fall back to the status bar"
+        );
+    }
+
+    #[test]
+    fn test_panel_menu_anchor_and_attach() {
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::StatusBar, DockPosition::Left),
+            (Anchor::BottomLeft, Anchor::TopLeft)
+        );
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::StatusBar, DockPosition::Right),
+            (Anchor::BottomRight, Anchor::TopRight)
+        );
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::StatusBar, DockPosition::Bottom),
+            (Anchor::BottomRight, Anchor::TopRight)
+        );
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::DockHeader, DockPosition::Left),
+            (Anchor::TopLeft, Anchor::BottomLeft)
+        );
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::DockHeader, DockPosition::Right),
+            (Anchor::TopRight, Anchor::BottomRight)
+        );
+        assert_eq!(
+            panel_menu_anchor_and_attach(DockPanelButtonPosition::DockHeader, DockPosition::Bottom),
+            (Anchor::BottomLeft, Anchor::TopLeft)
+        );
+    }
+
+    #[test]
+    fn test_dock_panel_button_position_deserialization() {
+        assert_eq!(
+            serde_json::from_str::<DockPanelButtonPosition>(r#""status_bar""#).ok(),
+            Some(DockPanelButtonPosition::StatusBar)
+        );
+        assert_eq!(
+            serde_json::from_str::<DockPanelButtonPosition>(r#""dock_header""#).ok(),
+            Some(DockPanelButtonPosition::DockHeader)
+        );
+    }
+
+    gpui::actions!(dock_header_test_only, [ToggleFirstHeaderPanel, ToggleSecondHeaderPanel]);
+
+    struct HeaderTestPanel<const INDEX: usize> {
+        position: DockPosition,
+        zoomed: bool,
+        focus_handle: FocusHandle,
+    }
+
+    impl<const INDEX: usize> HeaderTestPanel<INDEX> {
+        fn new(position: DockPosition, cx: &mut App) -> Self {
+            Self {
+                position,
+                zoomed: false,
+                focus_handle: cx.focus_handle(),
+            }
+        }
+    }
+
+    impl<const INDEX: usize> EventEmitter<PanelEvent> for HeaderTestPanel<INDEX> {}
+
+    impl<const INDEX: usize> Focusable for HeaderTestPanel<INDEX> {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl<const INDEX: usize> Render for HeaderTestPanel<INDEX> {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id(("header-test-panel", INDEX))
+                .track_focus(&self.focus_handle(cx))
+        }
+    }
+
+    impl<const INDEX: usize> Panel for HeaderTestPanel<INDEX> {
+        fn persistent_name() -> &'static str {
+            if INDEX == 0 {
+                "FirstHeaderPanel"
+            } else {
+                "SecondHeaderPanel"
+            }
+        }
+
+        fn panel_key() -> &'static str {
+            Self::persistent_name()
+        }
+
+        fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+            self.position
+        }
+
+        fn position_is_valid(&self, _position: DockPosition) -> bool {
+            true
+        }
+
+        fn set_position(
+            &mut self,
+            position: DockPosition,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.position = position;
+        }
+
+        fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+            px(240.)
+        }
+
+        fn icon(&self, _window: &Window, _cx: &App) -> Option<ui::IconName> {
+            Some(if INDEX == 0 {
+                ui::IconName::Terminal
+            } else {
+                ui::IconName::MagnifyingGlass
+            })
+        }
+
+        fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+            Some(if INDEX == 0 {
+                "First Header Panel"
+            } else {
+                "Second Header Panel"
+            })
+        }
+
+        fn toggle_action(&self) -> Box<dyn Action> {
+            if INDEX == 0 {
+                ToggleFirstHeaderPanel.boxed_clone()
+            } else {
+                ToggleSecondHeaderPanel.boxed_clone()
+            }
+        }
+
+        fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
+            self.zoomed
+        }
+
+        fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, _cx: &mut Context<Self>) {
+            self.zoomed = zoomed;
+        }
+
+        fn activation_priority(&self) -> u32 {
+            100 + INDEX as u32
+        }
+    }
+
+    #[gpui::test]
+    async fn test_dock_header_hides_status_bar_buttons(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let redraw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        let (bottom_dock, panel_buttons, first_panel) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let first_panel = cx.new(|cx| HeaderTestPanel::<0>::new(DockPosition::Bottom, cx));
+                let second_panel =
+                    cx.new(|cx| HeaderTestPanel::<1>::new(DockPosition::Bottom, cx));
+                workspace.add_panel(first_panel.clone(), window, cx);
+                workspace.add_panel(second_panel, window, cx);
+                let bottom_dock = workspace.bottom_dock().clone();
+                bottom_dock.update(cx, |dock, cx| {
+                    dock.activate_panel(0, window, cx);
+                    dock.set_open(true, window, cx);
+                });
+                let panel_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
+                (bottom_dock, panel_buttons, first_panel)
+            });
+        redraw(cx);
+
+        let status_bar_icon_y = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("panel button should render in status bar by default")
+            .origin
+            .y;
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(DockPanelButtonPosition::DockHeader);
+            });
+        });
+        redraw(cx);
+        assert!(
+            !panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)),
+            "status bar panel buttons should hide when the dock header is active"
+        );
+        let header_icon_y = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("panel button should render in dock header")
+            .origin
+            .y;
+        assert!(
+            header_icon_y < status_bar_icon_y,
+            "dock header button should render above the status bar"
+        );
+
+        // No fallback: closing the dock hides the buttons entirely instead of
+        // moving them back to the status bar.
+        bottom_dock.update_in(cx, |dock, window, cx| dock.set_open(false, window, cx));
+        redraw(cx);
+        assert!(
+            !panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)),
+            "status bar panel buttons must not reappear when the dock is closed"
+        );
+        assert!(cx.debug_bounds("ICON-Terminal").is_none());
+
+        // Re-open with active panel -> back in dock header.
+        bottom_dock.update_in(cx, |dock, window, cx| {
+            dock.activate_panel(0, window, cx);
+            dock.set_open(true, window, cx);
+        });
+        redraw(cx);
+        assert!(!panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)));
+        assert!(
+            cx.debug_bounds("ICON-Terminal")
+                .expect("panel button should return to dock header")
+                .origin
+                .y
+                < status_bar_icon_y
+        );
+
+        // No fallback: an open dock with no active panel renders no header,
+        // and the buttons stay out of the status bar.
+        bottom_dock.update(cx, |dock, cx| {
+            dock.active_panel_index = None;
+            cx.notify();
+        });
+        redraw(cx);
+        assert!(
+            !panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)),
+            "status bar panel buttons must not appear when the dock has no active panel"
+        );
+        assert!(cx.debug_bounds("ICON-Terminal").is_none());
+
+        // Restore active panel -> back in dock header.
+        bottom_dock.update_in(cx, |dock, window, cx| dock.activate_panel(0, window, cx));
+        redraw(cx);
+        assert!(!panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)));
+        assert!(cx.debug_bounds("ICON-Terminal").is_some());
+
+        // No fallback: while a zoom layer is open the buttons don't move to
+        // the status bar either.
+        first_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        redraw(cx);
+        assert!(
+            bottom_dock.read_with(cx, |dock, _| dock.zoom_layer_open),
+            "dock should track open zoom layer"
+        );
+        assert!(
+            !panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)),
+            "status bar panel buttons must not appear while a zoom layer is open"
+        );
+
+        // Exit zoom -> back in dock header.
+        first_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        redraw(cx);
+        assert!(!bottom_dock.read_with(cx, |dock, _| dock.zoom_layer_open));
+        assert!(!panel_buttons.read_with(cx, |buttons, cx| buttons.is_visible(cx)));
+        assert!(
+            cx.debug_bounds("ICON-Terminal")
+                .expect("panel button should return to dock header after exiting zoom")
+                .origin
+                .y
+                < status_bar_icon_y
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dock_header_arrow_key_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut settings_store = SettingsStore::test(cx);
+            settings_store.update_user_settings(cx, |settings| {
+                settings.dock.get_or_insert_default().bottom_panel_buttons =
+                    Some(DockPanelButtonPosition::DockHeader);
+            });
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let redraw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        let bottom_dock = workspace.update_in(cx, |workspace, window, cx| {
+            let first_panel = cx.new(|cx| HeaderTestPanel::<0>::new(DockPosition::Bottom, cx));
+            let second_panel = cx.new(|cx| HeaderTestPanel::<1>::new(DockPosition::Bottom, cx));
+            workspace.add_panel(first_panel, window, cx);
+            workspace.add_panel(second_panel, window, cx);
+            let bottom_dock = workspace.bottom_dock().clone();
+            bottom_dock.update(cx, |dock, cx| {
+                dock.activate_panel(0, window, cx);
+                dock.set_open(true, window, cx);
+            });
+            bottom_dock
+        });
+        redraw(cx);
+
+        assert!(cx.debug_bounds("ICON-Terminal").is_some());
+        assert!(cx.debug_bounds("ICON-MagnifyingGlass").is_some());
+
+        let header_focus_handle =
+            bottom_dock.read_with(cx, |dock, _| dock.header_focus_handle.clone());
+        let first_focus = workspace.update_in(cx, |_, window, cx| {
+            window.focus(&header_focus_handle, cx);
+            window.focus_next(cx);
+            let focused = window
+                .focused(cx)
+                .expect("first dock header button should receive focus");
+            assert_ne!(focused, header_focus_handle);
+            assert!(
+                header_focus_handle.contains(&focused, window),
+                "focused button should reside within the dock header toolbar"
+            );
+            focused
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        let second_focus = workspace.update_in(cx, |_, window, cx| {
+            let focused = window
+                .focused(cx)
+                .expect("second dock header button should receive focus");
+            assert_ne!(focused, first_focus);
+            assert!(
+                header_focus_handle.contains(&focused, window),
+                "right arrow should keep focus inside dock header"
+            );
+            focused
+        });
+
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, window, cx| {
+            assert_eq!(
+                window.focused(cx),
+                Some(second_focus),
+                "right arrow should clamp at the last dock header button"
+            );
+        });
+
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, window, cx| {
+            assert_eq!(
+                window.focused(cx),
+                Some(first_focus.clone()),
+                "left arrow should move back to the first dock header button"
+            );
+        });
+
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        workspace.update_in(cx, |_, window, cx| {
+            assert_eq!(
+                window.focused(cx),
+                Some(first_focus),
+                "left arrow should clamp at the first dock header button"
+            );
+        });
     }
 }

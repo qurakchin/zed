@@ -112,6 +112,32 @@ Non-negative `float` values
 }
 ```
 
+## Dock {#dock}
+
+- Description: Configuration for dock panel buttons.
+- Setting: `dock`
+- Default:
+
+```json [settings]
+{
+  "dock": {
+    "left_panel_buttons": "status_bar",
+    "bottom_panel_buttons": "status_bar",
+    "right_panel_buttons": "status_bar"
+  }
+}
+```
+
+**Options**
+
+- `left_panel_buttons`: Where to show the left dock's panel buttons: `"status_bar"` (default) or `"dock_header"`.
+- `bottom_panel_buttons`: Where to show the bottom dock's panel buttons: `"status_bar"` (default) or `"dock_header"`.
+- `right_panel_buttons`: Where to show the right dock's panel buttons: `"status_bar"` (default) or `"dock_header"`.
+
+When set to `"dock_header"`, buttons render only in the dock header and never fall back to the status bar: they are hidden while the dock is closed, has no active panel, or a zoom layer is open. While configured as `"dock_header"`, the `"Hide Button"` entry is omitted from the panel button context menu so you do not lose the entry point when the dock header becomes active again.
+
+Buttons placed in `"status_bar"` depend on `status_bar.experimental.show`; if the status bar is hidden (`"status_bar": { "experimental.show": false }`), they will not be visible, so keep a titlebar toggle button or keybinding available.
+
 ## Agent Panel {#agent-panel}
 
 To configure panel sizing, open the Settings Editor and search for “Agent Panel Default Width” or “Agent Panel Flexible Sizing”.
@@ -5120,6 +5146,36 @@ This is separate from `project_panel.sticky_scroll`, which controls sticky folde
 - Setting: `search_on_type`
 - Default: `true`
 
+## Search Panel {#search-panel}
+
+- Description: Configuration for the side-panel search view.
+- Setting: `search_panel`
+- Default:
+
+```json [settings]
+{
+  "search_panel": {
+    "button": true,
+    "dock": "left",
+    "compact_layout": true,
+    "compact_results": true,
+    "show_result_line_numbers": false,
+    "collapse_results_by_default": true
+  }
+}
+```
+
+**Options**
+
+- `button`: Whether to show the search panel button in the status bar. Default: `true`.
+- `dock`: Where to dock the search panel (`"left"` or `"right"`). Default: `"left"`.
+- `compact_layout`: Use a compact layout for the search panel's header and controls. Default: `true`.
+- `compact_results`: Use compact text styling and no soft-wrapping for search results. Default: `true`.
+- `show_result_line_numbers`: Whether to show line numbers in search results. Default: `false`.
+- `collapse_results_by_default`: Collapse search results by default once a search completes. Default: `true`.
+
+Toggle focus on the Search Panel with {#action search_panel::ToggleFocus} (`cmd-k f` on macOS, `ctrl-k f` on Linux/Windows; inside `SearchPanel`, `cmd-shift-f` on macOS or `ctrl-shift-f` on Linux/Windows). Within the panel, `escape` toggles focus between the search input and the results editor via `project_search::ToggleFocus` (and propagates outward when there are no results to focus), `up`/`down` browse search query history in the search input, `enter` confirms search or replaces the next match in the replace input, `cmd-enter` (macOS) / `ctrl-alt-enter` (Linux/Windows) replaces all, and match navigation uses `cmd-g`/`cmd-shift-g` (macOS) or `f3`/`shift-f3` (Linux/Windows). When `dock_header` is active, `left`/`right` arrow keys move focus across the dock header items.
+
 ## Search Wrap
 
 - Description: If `search_wrap` is disabled, search results do not wrap around the end of the file
@@ -5615,8 +5671,11 @@ These settings belong inside the `terminal` object.
 | `default_height`           | `320`   | Default height in pixels when docked to the bottom.                                                                                  |
 | `font_weight`              | `400`   | Font weight in CSS units, from `100` to `900`.                                                                                       |
 | `max_scroll_history_lines` | `10000` | Scrollback line limit for non-task terminals, capped at `100000`; `0` disables scrollback. Changes apply to newly created terminals. |
-| `show_count_badge`         | `false` | Show the number of open terminals on the panel icon.                                                                                 |
-| `bell`                     | `"off"` | Use `"system"` to play the OS alert sound for the terminal bell, or `"off"` for silence.                                             |
+| `show_count_badge`         | `false`        | Show the number of open terminals on the panel icon.                                                                                 |
+| `bell`                     | `"off"`        | Use `"system"` to play the OS alert sound for the terminal bell, or `"off"` for silence.                                             |
+| `tab_bar_layout`           | `"horizontal"` | The layout of the terminal panel's tab bar: `"horizontal"` or `"vertical"`.                                                          |
+| `tab_bar_side`             | `"left"`       | Which side of the terminal panel the vertical tab bar is placed on: `"left"` or `"right"`. Only applies when `tab_bar_layout` is `"vertical"`. |
+| `tab_bar_width`            | `180`          | The width of the vertical terminal tab bar in pixels, clamped to `120`–`480` (non-finite values fall back to `180`) and capped at `50%` of the terminal panel width. Only applies when `tab_bar_layout` is `"vertical"`. |
 
 ### Terminal: Dock
 
@@ -6453,6 +6512,10 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
     "show_user_picture": true,
     "show_user_menu": true,
     "show_sign_in": true,
+    "show_threads_sidebar_toggle": true,
+    "show_left_dock_toggle": true,
+    "show_right_dock_toggle": true,
+    "show_bottom_dock_toggle": true,
     "show_menus": false,
     "open_menus_on_hover": false,
     "button_layout": "platform_default"
@@ -6471,6 +6534,10 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 - `show_user_picture`: Whether to show user picture in the titlebar
 - `show_user_menu`: Whether to show the user menu button in the titlebar (the one that displays your avatar by default and contains options like Settings, Keymap, Themes, etc.)
 - `show_sign_in`: Whether to show the sign in button in the titlebar
+- `show_threads_sidebar_toggle`: Whether to show the threads sidebar toggle button in the titlebar. The button only appears when multi-workspace mode is enabled
+- `show_left_dock_toggle`: Whether to show the left dock toggle button in the titlebar
+- `show_right_dock_toggle`: Whether to show the right dock toggle button in the titlebar
+- `show_bottom_dock_toggle`: Whether to show the bottom dock toggle button in the titlebar
 - `show_menus`: Whether to show the menus in the titlebar
 - `open_menus_on_hover`: Whether to open title-bar menus on hover. Once a menu is open, hovering always switches between menus.
 - `button_layout`: The layout of window control buttons in the title bar (Linux only). Can be set to `"platform_default"` to follow the system setting, `"standard"` to use Zed's built-in layout, or a custom format like `"close:minimize,maximize"`
@@ -6672,6 +6739,8 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
     "title_tooltip_delay": "default",
     "diagnostic_badges": false,
     "git_status_indicator": false,
+    "open_editors": false,
+    "open_editors_sort_order": "pane_order",
     "hide_root": false,
     "hide_hidden": false,
     "starts_open": true,
@@ -6694,6 +6763,19 @@ These settings belong inside the `project_panel` object.
 | `title_tooltip_delay`  | `"default"` | Title tooltip delay: `"default"` for 1500 ms, `"disabled"`, or `{"custom": 500}` for a custom delay in milliseconds. |
 | `diagnostic_badges`    | `false`     | Show error and warning count badges next to file names.                                                              |
 | `git_status_indicator` | `false`     | Show Git status indicators next to file names.                                                                       |
+
+### Open Editors {#project-panel-open-editors}
+
+These settings belong inside the `project_panel` object.
+
+| Setting                   | Default         | Description                                                            |
+| ------------------------- | --------------- | ---------------------------------------------------------------------- |
+| `open_editors`            | `false`         | Show the "Open Editors" section above the project panel entries.       |
+| `open_editors_sort_order` | `"pane_order"`  | Order the section by pane tab order (`"pane_order"`) or by file name (`"alphabetical"`). |
+
+When more than one pane holds open editors, the section groups the rows under a `Group N`
+header per pane, and the right-click close actions are labeled with the group they apply to.
+Editors whose file names are not unique show their parent directory next to the file name.
 
 ### Dock
 
