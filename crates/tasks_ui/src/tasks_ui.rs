@@ -15,8 +15,10 @@ use tree_sitter::{Query, StreamingIterator as _};
 use workspace::Workspace;
 
 mod modal;
+mod spawn_task_menu;
 
 pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TasksModal};
+pub use spawn_task_menu::SpawnTaskMenu;
 
 /// Inserts `new_task` (pretty-printed JSON object text) at the end of the top-level JSON
 /// array in the editor's buffer, creating the array if the buffer has none, and moves the
@@ -101,6 +103,9 @@ pub fn insert_task_json_into_editor(
 }
 
 pub fn init(cx: &mut App) {
+    cx.set_global(workspace::SpawnTaskMenuCallbacks {
+        render_button: spawn_task_menu::spawn_task_menu_button,
+    });
     cx.observe_new(
         |workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>| {
             workspace
