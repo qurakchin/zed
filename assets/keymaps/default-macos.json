@@ -536,6 +536,55 @@
     },
   },
   {
+    "context": "SearchPanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "project_search::ToggleFocus",
+      "cmd-shift-f": "search_panel::ToggleFocus",
+      "cmd-shift-j": "project_search::ToggleFilters",
+      "cmd-shift-enter": "project_search::ToggleAllSearchResults",
+      "cmd-shift-h": "search::ToggleReplace",
+      "cmd-g": "search::SelectNextMatch",
+      "cmd-shift-g": "search::SelectPreviousMatch",
+      "alt-cmd-c": "search::ToggleCaseSensitive",
+      "alt-cmd-w": "search::ToggleWholeWord",
+      "alt-cmd-g": "search::ToggleRegex",
+      "alt-cmd-x": "search::ToggleRegex",
+    },
+  },
+  {
+    "context": "SearchPanel > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "project_search::ToggleFocus",
+    },
+  },
+  {
+    "context": "SearchPanel && in_results > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "search_panel::OpenSelectedMatch",
+    },
+  },
+  {
+    "context": "SearchPanel && in_search_editor > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "ctrl-enter": "editor::Newline",
+      "up": "search::PreviousHistoryQuery",
+      "down": "search::NextHistoryQuery",
+    },
+  },
+  {
+    "context": "SearchPanel && in_replace > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "search::ReplaceNext",
+      "cmd-enter": "search::ReplaceAll",
+    },
+  },
+  {
     "context": "Pane",
     "use_key_equivalents": true,
     "bindings": {
@@ -760,6 +809,7 @@
       "cmd-shift-p": "command_palette::Toggle",
       "cmd-shift-m": "diagnostics::Deploy",
       "cmd-shift-e": "project_panel::ToggleFocus",
+      "cmd-k f": "search_panel::ToggleFocus",
       "cmd-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",

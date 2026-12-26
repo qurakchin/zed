@@ -25,8 +25,28 @@ impl Editor {
         cx.notify();
     }
 
+    /// Sets a refinement applied on top of the editor's base text style.
+    /// Callers must call `cx.notify()` if the editor is already rendered.
     pub fn set_text_style_refinement(&mut self, style: TextStyleRefinement) {
         self.text_style_refinement = Some(style);
+    }
+
+    /// Clears any text style refinement previously set with
+    /// [`Self::set_text_style_refinement`] and notifies subscribers.
+    pub fn clear_text_style_refinement(&mut self, cx: &mut Context<Self>) {
+        self.text_style_refinement = None;
+        cx.notify();
+    }
+
+    /// Overrides the editor's soft wrap mode, or restores the global setting
+    /// when passed `None`, and notifies subscribers.
+    pub fn set_soft_wrap_mode_override(
+        &mut self,
+        mode: Option<language_settings::SoftWrap>,
+        cx: &mut Context<Self>,
+    ) {
+        self.soft_wrap_mode_override = mode;
+        cx.notify();
     }
 
     /// called by the Element so we know what style we were most recently rendered with.
