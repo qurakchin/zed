@@ -1,7 +1,7 @@
-use crate::ItemHandle;
+use crate::{ItemHandle, Workspace};
 use gpui::{
-    AnyView, App, Context, Div, Entity, EntityId, EventEmitter, Global, KeyContext,
-    ParentElement as _, Render, Styled, Window,
+    Anchor, AnyElement, AnyView, App, Context, Div, Entity, EntityId, EventEmitter, Global,
+    KeyContext, ParentElement as _, Render, Styled, WeakEntity, Window,
 };
 use language::LanguageRegistry;
 use std::sync::Arc;
@@ -15,6 +15,14 @@ pub struct PaneSearchBarCallbacks {
 }
 
 impl Global for PaneSearchBarCallbacks {}
+
+/// Allows the terminal panel's tab bar to render the task-spawn dropdown
+/// without depending on the higher-level `tasks_ui` crate.
+pub struct SpawnTaskMenuCallbacks {
+    pub render_button: fn(WeakEntity<Workspace>, Anchor, &App) -> AnyElement,
+}
+
+impl Global for SpawnTaskMenuCallbacks {}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ToolbarItemEvent {

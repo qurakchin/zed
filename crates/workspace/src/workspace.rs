@@ -146,7 +146,8 @@ use task::{DebugScenario, SharedTaskContext, SpawnInTerminal};
 use theme::{ActiveTheme, SystemAppearance};
 use theme_settings::ThemeSettings;
 pub use toolbar::{
-    PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
+    PaneSearchBarCallbacks, SpawnTaskMenuCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation,
+    ToolbarItemView,
 };
 pub use ui;
 use ui::{Window, prelude::*};

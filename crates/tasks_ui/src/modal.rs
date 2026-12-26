@@ -1,24 +1,23 @@
 use std::sync::Arc;
 
+use crate::spawn_task_menu::{format_tags_label, task_source_icon, task_tooltip_text};
 use crate::TaskContexts;
-use editor::Editor;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription, Task, WeakEntity,
     Window,
 };
-use itertools::Itertools;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
 use project::{TaskSourceKind, task_store::TaskStore};
 use task::{DebugScenario, ResolvedTask, RevealTarget, TaskContext, TaskTemplate};
 use ui::{
-    ActiveTheme, Clickable, FluentBuilder as _, IconButtonShape, IconWithIndicator, Indicator,
+    ActiveTheme, Clickable, FluentBuilder as _, IconButtonShape, IconWithIndicator,
     IntoElement, KeyBinding, ListItem, ListItemSpacing, RenderOnce, Toggleable, Tooltip, div,
     prelude::*,
 };
 
-use util::{ResultExt, truncate_and_trailoff};
+use util::ResultExt;
 use workspace::{ModalView, Workspace};
 pub use zed_actions::{Rerun, Spawn};
 
@@ -234,8 +233,6 @@ impl Focusable for TasksModal {
 
 impl ModalView for TasksModal {}
 
-const MAX_TAGS_LINE_LEN: usize = 30;
-
 impl PickerDelegate for TasksModalDelegate {
     type ListItem = ListItem;
 
@@ -273,82 +270,40 @@ impl PickerDelegate for TasksModalDelegate {
         let candidates = match &self.candidates {
             Some(_) => Task::ready(self.match_candidates.clone()),
             None => {
-                if let Some(task_inventory) = self.task_store.read(cx).task_inventory().cloned() {
-                    let task_list = task_inventory.update(cx, |this, cx| {
-                        this.used_and_current_resolved_tasks(self.task_contexts.clone(), cx)
-                    });
-                    let workspace = self.workspace.clone();
-                    let lsp_task_sources = self.task_contexts.lsp_task_sources.clone();
-                    let task_position = self.task_contexts.latest_selection;
-                    cx.spawn(async move |picker, cx| {
-                        let (used, current) = task_list.await;
-                        let Ok((lsp_tasks, prefer_lsp)) = workspace.update(cx, |workspace, cx| {
-                            let lsp_tasks = editor::lsp_tasks(
-                                workspace.project().clone(),
-                                &lsp_task_sources,
-                                task_position,
-                                cx,
-                            );
-                            let prefer_lsp = workspace
-                                .active_item(cx)
-                                .and_then(|item| item.downcast::<Editor>())
-                                .map(|editor| {
-                                    editor
-                                        .read(cx)
-                                        .buffer()
-                                        .read(cx)
-                                        .language_settings(cx)
-                                        .tasks
-                                        .prefer_lsp
-                                })
-                                .unwrap_or(false);
-                            (lsp_tasks, prefer_lsp)
-                        }) else {
-                            return Default::default();
-                        };
+                let workspace = self.workspace.clone();
+                let task_contexts = self.task_contexts.clone();
+                let task_store = self.task_store.clone();
+                cx.spawn(async move |picker, cx| {
+                    let Some(workspace) = workspace.upgrade() else {
+                        return Default::default();
+                    };
+                    let Some((used_len, new_candidates)) =
+                        crate::spawn_task_menu::build_task_candidates(
+                            workspace,
+                            task_contexts,
+                            task_store,
+                            cx,
+                        )
+                        .await
+                    else {
+                        return Default::default();
+                    };
+                    picker
+                        .update(cx, |picker, _| {
+                            picker.delegate.last_used_candidate_index = if used_len == 0 {
+                                None
+                            } else {
+                                Some(used_len - 1)
+                            };
 
-                        let lsp_tasks = lsp_tasks.await;
-                        picker
-                            .update(cx, |picker, _| {
-                                picker.delegate.last_used_candidate_index = if used.is_empty() {
-                                    None
-                                } else {
-                                    Some(used.len() - 1)
-                                };
-
-                                let mut new_candidates = used;
-                                let add_current_language_tasks =
-                                    !prefer_lsp || lsp_tasks.is_empty();
-                                new_candidates.extend(lsp_tasks.into_iter().flat_map(
-                                    |(kind, tasks_with_locations)| {
-                                        tasks_with_locations
-                                            .into_iter()
-                                            .sorted_by_key(|(location, task)| {
-                                                (location.is_none(), task.resolved_label.clone())
-                                            })
-                                            .map(move |(_, task)| (kind.clone(), task))
-                                    },
-                                ));
-                                // todo(debugger): We're always adding lsp tasks here even if prefer_lsp is false
-                                // We should move the filter to new_candidates instead of on current
-                                // and add a test for this
-                                new_candidates.extend(current.into_iter().filter(
-                                    |(task_kind, _)| {
-                                        add_current_language_tasks
-                                            || !matches!(task_kind, TaskSourceKind::Language { .. })
-                                    },
-                                ));
-                                let match_candidates = string_match_candidates(&new_candidates);
-                                picker.delegate.match_candidates = match_candidates.clone();
-                                picker.delegate.candidates = Some(new_candidates);
-                                match_candidates
-                            })
-                            .ok()
-                            .unwrap_or_default()
-                    })
-                } else {
-                    Task::ready(Default::default())
-                }
+                            let match_candidates = string_match_candidates(&new_candidates);
+                            picker.delegate.match_candidates = match_candidates.clone();
+                            picker.delegate.candidates = Some(new_candidates);
+                            match_candidates
+                        })
+                        .ok()
+                        .unwrap_or_default()
+                })
             }
         };
 
@@ -447,69 +402,15 @@ impl PickerDelegate for TasksModalDelegate {
         let hit = &self.matches.get(ix)?;
         let (source_kind, resolved_task) = &candidates.get(hit.candidate_id)?;
         let template = resolved_task.original_task();
-        let display_label = resolved_task.display_label();
-
-        let mut tooltip_label_text =
-            if display_label != &template.label || source_kind == &TaskSourceKind::UserInput {
-                resolved_task.resolved_label.clone()
-            } else {
-                String::new()
-            };
-
-        if resolved_task.resolved.command_label != resolved_task.resolved_label {
-            if !tooltip_label_text.trim().is_empty() {
-                tooltip_label_text.push('\n');
-            }
-            tooltip_label_text.push_str(&resolved_task.resolved.command_label);
-        }
-
-        if !template.tags.is_empty() {
-            tooltip_label_text.push('\n');
-            tooltip_label_text.push_str(
-                template
-                    .tags
-                    .iter()
-                    .map(|tag| format!("\n#{}", tag))
-                    .collect::<Vec<_>>()
-                    .concat()
-                    .as_str(),
-            );
-        }
-        let tooltip_label = if tooltip_label_text.trim().is_empty() {
-            None
-        } else {
-            Some(Tooltip::simple(tooltip_label_text, cx))
-        };
+        let tooltip_label =
+            task_tooltip_text(source_kind, resolved_task).map(|text| Tooltip::simple(text, cx));
 
         let highlighted_location = HighlightedMatch {
             text: hit.string.clone(),
             highlight_positions: hit.positions.clone(),
             color: Color::Default,
         };
-        let icon = match source_kind {
-            TaskSourceKind::UserInput => Some(Icon::new(IconName::Terminal)),
-            TaskSourceKind::AbsPath { .. } => Some(Icon::new(IconName::Settings)),
-            TaskSourceKind::Worktree { .. } => Some(Icon::new(IconName::FileTree)),
-            TaskSourceKind::Lsp {
-                language_name: name,
-                ..
-            }
-            | TaskSourceKind::Language { name, .. } => file_icons::FileIcons::get(cx)
-                .get_icon_for_type(&name.to_lowercase(), cx)
-                .map(Icon::from_path),
-        }
-        .map(|icon| icon.color(Color::Muted).size(IconSize::Small));
-        let indicator = if matches!(source_kind, TaskSourceKind::Lsp { .. }) {
-            Some(Indicator::icon(
-                Icon::new(IconName::BoltOutlined).size(IconSize::Small),
-            ))
-        } else {
-            None
-        };
-        let icon = icon.map(|icon| {
-            IconWithIndicator::new(icon, indicator)
-                .indicator_border_color(Some(cx.theme().colors().border_transparent))
-        });
+        let icon = task_source_icon(source_kind, cx);
         let history_run_icon = if Some(ix) <= self.divider_index {
             Some(
                 Icon::new(IconName::HistoryRerun)
@@ -533,15 +434,9 @@ impl PickerDelegate for TasksModalDelegate {
                 .end_slot::<AnyElement>(
                     h_flex()
                         .gap_1()
-                        .child(Label::new(truncate_and_trailoff(
-                            &template
-                                .tags
-                                .iter()
-                                .map(|tag| format!("#{}", tag))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                            MAX_TAGS_LINE_LEN,
-                        )))
+                        .child(Label::new(
+                            format_tags_label(&template.tags).unwrap_or_default(),
+                        ))
                         .flex_none()
                         .child(history_run_icon.unwrap())
                         .into_any_element(),
