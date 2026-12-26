@@ -1,3 +1,4 @@
+mod open_editors;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -5,6 +6,7 @@ mod utils;
 use anyhow::{Context as _, Result};
 use client::{ErrorCode, ErrorExt};
 use collections::{BTreeSet, HashMap, hash_map};
+use db::{AppDatabase, kvp::KeyValueStore};
 use editor::{
     Editor, EditorEvent, MultiBufferOffset,
     items::{
@@ -19,9 +21,9 @@ use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
     ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
-    DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
-    FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, KeyContext,
-    ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
+    DragMoveEvent, Entity, EntityId, EventEmitter, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point,
     PromptLevel, Render, ScrollStrategy, Stateful, Styled, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
@@ -43,8 +45,8 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
-    update_settings_file,
+    DockSide, ProjectPanelEntrySpacing, ProjectPanelOpenEditorSortOrder, Settings, SettingsStore,
+    ShowDiagnostics, ShowIndentGuides, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::{
@@ -60,9 +62,10 @@ use std::{
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, ContextMenuEntry, DecoratedIcon, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
+    WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -72,8 +75,9 @@ use util::{
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
-    DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
-    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
+    CloseAllItems, CloseCleanItems, CloseOtherItems, DraggedSelection, OpenInTerminal, OpenMode,
+    OpenOptions, OpenVisible, PreviewTabsSettings, SaveIntent, SelectedEntry, SplitDirection,
+    Workspace, WorkspaceSettings, copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
@@ -91,6 +95,9 @@ use crate::{
 };
 
 const PROJECT_PANEL_KEY: &str = "ProjectPanel";
+/// `KeyValueStore` key holding whether the "Open Editors" section is collapsed.
+/// Stable across sessions so the section survives restarts.
+const OPEN_EDITORS_COLLAPSED_KEY: &str = "ProjectPanelOpenEditorsCollapsed";
 const NEW_ENTRY_ID: ProjectEntryId = ProjectEntryId::MAX;
 
 struct VisibleEntriesForWorktree {
@@ -170,6 +177,24 @@ pub struct ProjectPanel {
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     state: State,
+    open_editors: Vec<open_editors::OpenEditorEntry>,
+    /// Flat rows rendered by the virtualized section, including per-pane group
+    /// headers. Rebuilt only on structural changes, never on `ActiveItemChanged`.
+    open_editor_rows: Vec<open_editors::OpenEditorVirtualRow>,
+    /// Whether the rows above are split into per-pane groups, which also drives
+    /// the group-scoped labels in the rows' context menus.
+    open_editors_grouped: bool,
+    /// Row selected through the keyboard while the Open Editors section has
+    /// focus. `None` means the project tree owns keyboard navigation.
+    open_editors_selected: Option<usize>,
+    open_editors_collapsed: bool,
+    open_editors_scroll_handle: UniformListScrollHandle,
+    /// Last active item seen by the Open Editors section. Used to repaint on
+    /// `ActiveItemChanged` only when the active item actually changed, since
+    /// workspace also emits that event for title changes handled separately.
+    open_editors_active_item_id: Option<EntityId>,
+    open_editor_subscriptions: HashMap<EntityId, Subscription>,
+    open_editor_pane_subscriptions: HashMap<EntityId, Subscription>,
 }
 
 struct UpdateVisibleEntriesTask {
@@ -212,6 +237,17 @@ struct DeployedContextMenu {
     /// in. When `None`, the menu is placed like any other anchored element.
     anchor: Option<Anchor>,
     _subscription: Subscription,
+}
+
+struct OpenEditorContextMenuState {
+    has_other_item: bool,
+    has_clean_item: bool,
+    has_unpinned_item: bool,
+    absolute_path: Option<PathBuf>,
+    relative_path: Option<String>,
+    show_reveal_in_file_manager: bool,
+    show_reveal_in_project_panel: bool,
+    is_remote: bool,
 }
 
 enum DragTarget {
@@ -880,6 +916,12 @@ impl ProjectPanel {
                     if project_panel_settings.sort_order != new_settings.sort_order {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
+                    if project_panel_settings.open_editors != new_settings.open_editors
+                        || project_panel_settings.open_editors_sort_order
+                            != new_settings.open_editors_sort_order
+                    {
+                        this.sync_open_editors(window, cx);
+                    }
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
                         this.sticky_items_count = 0;
                     }
@@ -934,8 +976,65 @@ impl ProjectPanel {
                     project.read(cx).is_via_collab(),
                     &cx,
                 ),
+                open_editors: Vec::new(),
+                open_editor_rows: Vec::new(),
+                open_editors_grouped: false,
+                open_editors_selected: None,
+                open_editors_collapsed: false,
+                open_editors_scroll_handle: UniformListScrollHandle::new(),
+                open_editors_active_item_id: None,
+                open_editor_subscriptions: HashMap::default(),
+                open_editor_pane_subscriptions: HashMap::default(),
             };
+            this.restore_open_editors_collapsed(cx);
             this.update_visible_entries(None, false, false, window, cx);
+
+            if let Some(workspace) = this.workspace.upgrade() {
+                cx.subscribe_in(
+                    &workspace,
+                    window,
+                    |this, workspace, event, window, cx| match event {
+                        workspace::Event::PaneAdded(_)
+                        | workspace::Event::PaneRemoved
+                        | workspace::Event::ItemAdded { .. }
+                        | workspace::Event::ItemRemoved { .. } => {
+                            this.sync_open_editors(window, cx);
+                        }
+                        // Which editor is active is read live per row at render
+                        // time, so switching tabs only needs a repaint. Rescanning
+                        // and re-sorting the whole section on every tab switch
+                        // would make activation O(N log N). Ignore the event when
+                        // the active item did not change (e.g. a title update),
+                        // which is handled by the pane-scoped path instead.
+                        workspace::Event::ActiveItemChanged => {
+                            if this.open_editors_enabled(cx) {
+                                let active_item_id = workspace
+                                    .read(cx)
+                                    .active_item(cx)
+                                    .map(|item| item.item_id());
+                                if this.open_editors_active_item_id != active_item_id {
+                                    this.open_editors_active_item_id = active_item_id;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        workspace::Event::UserSavedItem { pane, .. } => {
+                            if let Some(pane) = pane.upgrade() {
+                                this.sync_open_editors_for_pane(&pane, window, cx);
+                            } else {
+                                this.sync_open_editors(window, cx);
+                            }
+                        }
+                        _ => {}
+                    },
+                )
+                .detach();
+            }
+            // `new` runs inside `Workspace::update`, so the initial sync must
+            // wait until that update finishes before reading the workspace.
+            cx.defer_in(window, |this, window, cx| {
+                this.sync_open_editors(window, cx);
+            });
 
             this
         });
@@ -991,6 +1090,7 @@ impl ProjectPanel {
                                     let entry = SelectedEntry { worktree_id, entry_id };
                                     project_panel.marked_entries.clear();
                                     project_panel.marked_entries.push(entry);
+                                    project_panel.open_editors_selected = None;
                                     project_panel.selection = Some(entry);
                                 });
                                 if !focus_opened_item {
@@ -1146,6 +1246,7 @@ impl ProjectPanel {
             return;
         };
 
+        self.open_editors_selected = None;
         self.selection = Some(SelectedEntry {
             worktree_id,
             entry_id,
@@ -1355,6 +1456,284 @@ impl ProjectPanel {
                 _subscription: subscription,
             });
         }
+
+        cx.notify();
+    }
+
+    fn open_editor_context_menu_state(
+        &self,
+        entry: &open_editors::OpenEditorEntry,
+        info: &open_editors::OpenEditorRowInfo,
+        cx: &App,
+    ) -> OpenEditorContextMenuState {
+        let (has_other_item, has_clean_item, has_unpinned_item) = match entry.pane.upgrade() {
+            Some(pane) => {
+                let pane = pane.read(cx);
+                let pinned_count = pane.pinned_count();
+                let mut has_other_item = false;
+                let mut has_clean_item = false;
+                for (index, item) in pane.items().enumerate() {
+                    if index < pinned_count {
+                        continue;
+                    }
+                    if item.item_id() != entry.item_id {
+                        has_other_item = true;
+                    }
+                    if !item.is_dirty(cx) {
+                        has_clean_item = true;
+                    }
+                }
+                (has_other_item, has_clean_item, pane.has_unpinned_tabs())
+            }
+            None => (false, false, false),
+        };
+
+        let project = self.project.read(cx);
+        let is_remote = project.is_remote();
+        let is_local = project.is_local() || project.is_via_wsl_with_host_interop(cx);
+        let path_style = project.path_style(cx);
+        let worktree = info
+            .project_path
+            .as_ref()
+            .and_then(|project_path| project.worktree_for_id(project_path.worktree_id, cx));
+        let worktree_is_dir = worktree.as_ref().is_some_and(|worktree| {
+            worktree
+                .read(cx)
+                .root_entry()
+                .is_some_and(|entry| entry.is_dir())
+        });
+        let worktree_is_visible = worktree
+            .as_ref()
+            .is_some_and(|worktree| worktree.read(cx).is_visible());
+        let worktree_store = project.worktree_store();
+        let absolute_path = info
+            .project_path
+            .as_ref()
+            .and_then(|project_path| worktree_store.read(cx).absolutize(project_path, cx));
+        let relative_path = info
+            .project_path
+            .as_ref()
+            .filter(|_| worktree_is_dir)
+            .map(|project_path| project_path.path.display(path_style).into_owned())
+            .filter(|path| !path.is_empty());
+        let show_reveal_in_file_manager =
+            is_local && !info.has_deleted_file && absolute_path.is_some();
+        let show_reveal_in_project_panel =
+            !info.has_deleted_file && relative_path.is_some() && worktree_is_visible;
+
+        OpenEditorContextMenuState {
+            has_other_item,
+            has_clean_item,
+            has_unpinned_item,
+            absolute_path,
+            relative_path,
+            show_reveal_in_file_manager,
+            show_reveal_in_project_panel,
+            is_remote,
+        }
+    }
+
+    /// Deploys the context menu for a row of the "Open Editors" section. Unlike
+    /// [`Self::deploy_context_menu`], this never touches `self.selection` and
+    /// never activates the row: right-clicking an editor must not change which
+    /// editor is focused.
+    fn deploy_open_editor_context_menu(
+        &mut self,
+        entry: open_editors::OpenEditorEntry,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.workspace.upgrade().and_then(|workspace| {
+            let workspace_ref = workspace.read(cx);
+            open_editors::open_editor_row_info(workspace_ref, cx, &entry)
+        }) else {
+            return;
+        };
+
+        let project = self.project.clone();
+        let focus_handle = self.focus_handle.clone();
+        let item_id = entry.item_id;
+        let pane = entry.pane.clone();
+        let state = self.open_editor_context_menu_state(&entry, &info, cx);
+
+        // When more than one pane holds open editors, `Close Others`, `Close
+        // Clean` and `Close All` all act on the right-clicked row's pane only, so
+        // the labels have to say so rather than reading like global actions.
+        let group_suffix = if self.open_editors_grouped {
+            format!(
+                " in Group {}",
+                open_editors::pane_group_number(&self.open_editors, &entry)
+            )
+        } else {
+            String::new()
+        };
+
+        let pane_for_close_others = pane.clone();
+        let close_others = ContextMenuEntry::new(format!("Close Others{group_suffix}"))
+            .disabled(!state.has_other_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_others.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    let pinned_count = pane.pinned_count();
+                    let has_closable_other_item = pane
+                        .items()
+                        .enumerate()
+                        .any(|(index, item)| index >= pinned_count && item.item_id() != item_id);
+                    if !has_closable_other_item {
+                        return;
+                    }
+                    pane.close_other_items(
+                        &CloseOtherItems {
+                            save_intent: Some(SaveIntent::Close),
+                            close_pinned: false,
+                        },
+                        Some(item_id),
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let pane_for_close_clean = pane.clone();
+        let close_clean = ContextMenuEntry::new(format!("Close Clean{group_suffix}"))
+            .disabled(!state.has_clean_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_clean.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.close_clean_items(
+                        &CloseCleanItems {
+                            close_pinned: false,
+                        },
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let pane_for_close_all = pane.clone();
+        let close_all = ContextMenuEntry::new(format!("Close All{group_suffix}"))
+            .disabled(!state.has_unpinned_item)
+            .handler(move |window, cx| {
+                let Some(pane) = pane_for_close_all.upgrade() else {
+                    return;
+                };
+                pane.update(cx, |pane, cx| {
+                    pane.close_all_items(
+                        &CloseAllItems {
+                            save_intent: Some(SaveIntent::Close),
+                            close_pinned: false,
+                        },
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            });
+
+        let absolute_path = state.absolute_path;
+        let absolute_path_for_copy = absolute_path.clone();
+        let copy_path = ContextMenuEntry::new("Copy Path")
+            .disabled(absolute_path.is_none())
+            .handler(move |_window, cx| {
+                let Some(path) = &absolute_path_for_copy else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+            });
+
+        let relative_path = state.relative_path;
+        let copy_relative_path = ContextMenuEntry::new("Copy Relative Path")
+            .disabled(relative_path.is_none())
+            .handler(move |_window, cx| {
+                let Some(path) = &relative_path else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+            });
+
+        let project_for_file_manager = project.clone();
+        let reveal_in_file_manager = ContextMenuEntry::new(
+            ui::utils::reveal_in_file_manager_label(state.is_remote),
+        )
+        .handler(move |_window, cx| {
+            let Some(path) = absolute_path.as_ref() else {
+                return;
+            };
+            project_for_file_manager.update(cx, |project, cx| project.reveal_path(path, cx));
+        });
+
+        let show_reveal_in_file_manager = state.show_reveal_in_file_manager;
+        let show_reveal_in_project_panel = state.show_reveal_in_project_panel;
+        let project_for_reveal = project.clone();
+        let project_path_for_reveal = info.project_path.clone();
+        let reveal_in_project_panel =
+            ContextMenuEntry::new("Reveal In Project Panel").handler(move |_window, cx| {
+                project_for_reveal.update(cx, |project, cx| {
+                    let entry_id = match project_path_for_reveal.as_ref() {
+                        Some(project_path) => project
+                            .entry_for_path(project_path, cx)
+                            .map(|entry| entry.id),
+                        None => None,
+                    };
+
+                    // Mirror the fallback used by the Reveal In Project Panel
+                    // action: when the entry is gone or lives in a hidden
+                    // worktree we can't reveal it, but we still activate the
+                    // panel so the user lands somewhere sensible.
+                    if let Some(entry_id) = entry_id
+                        && project
+                            .worktree_for_entry(entry_id, cx)
+                            .is_some_and(|worktree| worktree.read(cx).is_visible())
+                    {
+                        cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                        return;
+                    }
+                    cx.emit(project::Event::ActivateProjectPanel);
+                });
+            });
+
+        let context_menu = ContextMenu::build(window, cx, move |menu, _window, _cx| {
+            let mut menu = menu.context(focus_handle);
+            let entry_for_close = entry.clone();
+            menu = menu.entry("Close", None, move |window, cx| {
+                open_editors::close_open_editor(&entry_for_close, window, cx);
+            });
+            menu = menu
+                .item(close_others)
+                .item(close_clean)
+                .item(close_all)
+                .separator()
+                .item(copy_path)
+                .item(copy_relative_path);
+            if show_reveal_in_file_manager {
+                menu = menu.item(reveal_in_file_manager);
+            }
+            if show_reveal_in_project_panel {
+                menu = menu.item(reveal_in_project_panel);
+            }
+            menu
+        });
+
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&context_menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu.take();
+            cx.notify();
+        });
+        self.context_menu = Some(DeployedContextMenu {
+            menu: context_menu,
+            position,
+            anchor: None,
+            _subscription: subscription,
+        });
 
         cx.notify();
     }
@@ -1570,6 +1949,7 @@ impl ProjectPanel {
             match expanded_dir_ids.binary_search(&entry_id) {
                 Ok(ix) if entry.is_dir() => {
                     expanded_dir_ids.remove(ix);
+                    self.open_editors_selected = None;
                     self.selection = Some(SelectedEntry {
                         worktree_id,
                         entry_id,
@@ -1909,6 +2289,10 @@ impl ProjectPanel {
             });
             return;
         }
+        if self.open_editors_selected.is_some() {
+            self.step_open_editor_selection(-1, cx);
+            return;
+        }
         if let Some(previous_selection) = self.selection {
             let (mut worktree_ix, mut entry_ix, _) = self
                 .index_for_selection(previous_selection)
@@ -1919,6 +2303,13 @@ impl ProjectPanel {
                 worktree_ix -= 1;
                 entry_ix = self.state.visible_entries[worktree_ix].entries.len() - 1;
             } else {
+                // Already on the first entry: hand focus to the Open Editors
+                // section above the tree rather than stopping dead.
+                if let Some(last_row) = self.last_open_editor_row(cx) {
+                    self.open_editors_selected = Some(last_row);
+                    self.scroll_open_editor_into_view(last_row);
+                    cx.notify();
+                }
                 return;
             }
 
@@ -1937,9 +2328,94 @@ impl ProjectPanel {
             }
             self.autoscroll(cx);
             cx.notify();
+        } else if let Some(last_row) = self.last_open_editor_row(cx) {
+            self.open_editors_selected = Some(last_row);
+            self.scroll_open_editor_into_view(last_row);
+            cx.notify();
         } else {
             self.select_first(&SelectFirst {}, window, cx);
         }
+    }
+
+    /// Row indices of `open_editor_rows` that hold an editor, skipping the
+    /// per-pane group headers.
+    fn open_editor_row_indices(&self) -> Vec<usize> {
+        if self.open_editors_collapsed {
+            return Vec::new();
+        }
+        self.open_editor_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, open_editors::OpenEditorVirtualRow::Editor(_)))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn last_open_editor_row(&self, cx: &App) -> Option<usize> {
+        if !self.open_editors_enabled(cx) {
+            return None;
+        }
+        self.open_editor_row_indices().pop()
+    }
+
+    /// Moves the Open Editors keyboard selection by `delta` rows, skipping group
+    /// headers. Moving below the last row hands focus back to the project tree.
+    fn step_open_editor_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.open_editors_enabled(cx) {
+            self.open_editors_selected = None;
+            cx.notify();
+            return;
+        }
+        let indices = self.open_editor_row_indices();
+        let Some(current) = self
+            .open_editors_selected
+            .and_then(|selected| indices.binary_search(&selected).ok())
+        else {
+            return;
+        };
+        let next = current as isize + delta;
+        if next < 0 {
+            return;
+        }
+        if next as usize >= indices.len() {
+            self.open_editors_selected = None;
+            cx.notify();
+            return;
+        }
+        let next = indices[next as usize];
+        self.open_editors_selected = Some(next);
+        self.scroll_open_editor_into_view(next);
+        cx.notify();
+    }
+
+    fn scroll_open_editor_into_view(&self, row_index: usize) {
+        self.open_editors_scroll_handle
+            .scroll_to_item_strict(row_index, ScrollStrategy::Center);
+    }
+
+    /// Activates the Open Editors row the keyboard is on, reporting whether one
+    /// was selected. Group headers are never activatable.
+    fn activate_selected_open_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row) = self
+            .open_editors_selected
+            .and_then(|row_index| self.open_editor_rows.get(row_index))
+        else {
+            return false;
+        };
+        let open_editors::OpenEditorVirtualRow::Editor(entry) = row else {
+            return false;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        workspace.update(cx, |workspace, cx| {
+            open_editors::activate_open_editor(entry, workspace, window, cx);
+        });
+        true
     }
 
     fn extend_marked_entries(
@@ -1967,12 +2443,23 @@ impl ProjectPanel {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.edit_state.is_none()
+            && self.open_editors_selected.is_some()
+            && self.activate_selected_open_editor(window, cx)
+        {
+            return;
+        }
         if let Some(task) = self.confirm_edit(true, window, cx) {
             task.detach_and_notify_err(self.workspace.clone(), window, cx);
         }
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_editors_selected.is_some()
+            && self.activate_selected_open_editor(window, cx)
+        {
+            return;
+        }
         let preview_tabs_enabled =
             PreviewTabsSettings::get_global(cx).enable_preview_from_project_panel;
         self.open_internal(
@@ -2194,6 +2681,7 @@ impl ProjectPanel {
         let changes: Vec<Change>;
 
         if is_new_entry {
+            self.open_editors_selected = None;
             self.selection = Some(SelectedEntry {
                 worktree_id,
                 entry_id: NEW_ENTRY_ID,
@@ -2420,6 +2908,10 @@ impl ProjectPanel {
             self.clear_drag_state(cx);
             return;
         }
+        if self.open_editors_selected.is_some() {
+            self.open_editors_selected = None;
+            cx.notify();
+        }
         self.marked_entries.clear();
         cx.notify();
         self.discard_edit_state(window, cx);
@@ -2477,6 +2969,7 @@ impl ProjectPanel {
                     .read(cx)
                     .id();
 
+                self.open_editors_selected = None;
                 self.selection = Some(SelectedEntry {
                     worktree_id,
                     entry_id,
@@ -3269,6 +3762,10 @@ impl ProjectPanel {
             });
             return;
         }
+        if self.open_editors_selected.is_some() {
+            self.step_open_editor_selection(1, cx);
+            return;
+        }
         if let Some(previous_selection) = self.selection {
             let (mut worktree_ix, mut entry_ix, _) = self
                 .index_for_selection(previous_selection)
@@ -3337,6 +3834,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.expand_entry(selection.worktree_id, selection.entry_id, cx);
             self.update_visible_entries(
@@ -3376,6 +3874,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.expand_entry(selection.worktree_id, selection.entry_id, cx);
             self.update_visible_entries(
@@ -3414,6 +3913,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.expand_entry(selection.worktree_id, selection.entry_id, cx);
             self.update_visible_entries(
@@ -3449,6 +3949,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.autoscroll(cx);
             cx.notify();
@@ -3477,6 +3978,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.autoscroll(cx);
             cx.notify();
@@ -3506,6 +4008,7 @@ impl ProjectPanel {
         );
 
         if let Some(selection) = selection {
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             self.expand_entry(selection.worktree_id, selection.entry_id, cx);
             self.update_visible_entries(
@@ -3524,6 +4027,7 @@ impl ProjectPanel {
             if let Some(parent) = entry.path.parent() {
                 let worktree = worktree.read(cx);
                 if let Some(parent_entry) = worktree.entry_for_path(parent) {
+                    self.open_editors_selected = None;
                     self.selection = Some(SelectedEntry {
                         worktree_id: worktree.id(),
                         entry_id: parent_entry.id,
@@ -3549,6 +4053,7 @@ impl ProjectPanel {
                 worktree_id: *worktree_id,
                 entry_id: entry.id,
             };
+            self.open_editors_selected = None;
             self.selection = Some(selection);
             if window.modifiers().shift {
                 self.marked_entries.push(selection);
@@ -3573,6 +4078,7 @@ impl ProjectPanel {
                         worktree_id: *worktree_id,
                         entry_id: entry.id,
                     };
+                    self.open_editors_selected = None;
                     self.selection = Some(selection);
                     self.autoscroll(cx);
                     cx.notify();
@@ -3807,6 +4313,7 @@ impl ProjectPanel {
                 if let Some(entry) = last_succeed {
                     project_panel
                         .update_in(cx, |project_panel, window, cx| {
+                            project_panel.open_editors_selected = None;
                             project_panel.selection = Some(SelectedEntry {
                                 worktree_id,
                                 entry_id: entry.id,
@@ -5225,6 +5732,559 @@ impl ProjectPanel {
         }
     }
 
+    /// Whether the "Open Editors" section is enabled by settings.
+    fn open_editors_enabled(&self, cx: &App) -> bool {
+        ProjectPanelSettings::get_global(cx).open_editors
+    }
+
+    /// Reads the persisted collapsed state of the Open Editors section.
+    ///
+    /// `KeyValueStore` is backed by the per-App `AppDatabase`, which is only set
+    /// once the app database exists, so a missing global (headless tests, early
+    /// startup) simply leaves the section expanded.
+    fn restore_open_editors_collapsed(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<AppDatabase>() {
+            return;
+        }
+        let kvp = KeyValueStore::global(cx);
+        cx.spawn(async move |this, cx| {
+            let collapsed = kvp
+                .read_kvp(OPEN_EDITORS_COLLAPSED_KEY)
+                .log_err()
+                .flatten()
+                .is_some_and(|value| value == "1");
+            this.update(cx, |this, cx| {
+                this.open_editors_collapsed = collapsed;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Toggles the Open Editors section and persists the new state.
+    fn toggle_open_editors_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.open_editors_collapsed = !self.open_editors_collapsed;
+        if self.open_editors_collapsed {
+            self.open_editors_selected = None;
+        }
+        if cx.has_global::<AppDatabase>() {
+            let kvp = KeyValueStore::global(cx);
+            let collapsed = self.open_editors_collapsed;
+            cx.background_spawn(async move {
+                let value = if collapsed { "1" } else { "0" };
+                kvp.write_kvp(OPEN_EDITORS_COLLAPSED_KEY.to_string(), value.to_string())
+                    .await
+                    .log_err();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn clear_open_editors(&mut self) {
+        self.open_editors.clear();
+        self.open_editor_rows.clear();
+        self.open_editors_grouped = false;
+        self.open_editors_selected = None;
+        self.open_editors_active_item_id = None;
+        self.open_editor_subscriptions.clear();
+        self.open_editor_pane_subscriptions.clear();
+    }
+
+    fn sync_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = ProjectPanelSettings::get_global(cx);
+        let (enabled, sort_order) = (settings.open_editors, settings.open_editors_sort_order);
+
+        if !enabled {
+            self.clear_open_editors();
+            return;
+        }
+
+        let Some(workspace) = self.workspace.upgrade() else {
+            self.clear_open_editors();
+            cx.notify();
+            return;
+        };
+
+        let mut entries = {
+            let workspace_ref = workspace.read(cx);
+            open_editors::collect_open_editors(workspace_ref, sort_order, cx)
+        };
+        let active_item_id = workspace
+            .read(cx)
+            .active_item(cx)
+            .map(|item| item.item_id());
+        self.open_editors_active_item_id = active_item_id;
+
+        // Pane removal does not emit per-item `ItemRemoved` events, so
+        // pruning against the full set of live items is also what drops the
+        // subscriptions belonging to a removed pane.
+        let live_item_ids: HashSet<EntityId> = entries.iter().map(|entry| entry.item_id).collect();
+        open_editors::retain_live_subscriptions(
+            &mut self.open_editor_subscriptions,
+            &live_item_ids,
+        );
+
+        let (live_pane_ids, missing_panes, missing_handles) = {
+            let workspace_ref = workspace.read(cx);
+            let mut live_pane_ids = HashSet::new();
+            let mut missing_panes = Vec::new();
+            let mut missing_handles = Vec::new();
+            for pane in workspace_ref.panes() {
+                let pane_id = pane.entity_id();
+                live_pane_ids.insert(pane_id);
+                if !self.open_editor_pane_subscriptions.contains_key(&pane_id) {
+                    missing_panes.push(pane.clone());
+                }
+                let pane_ref = pane.read(cx);
+                for item in pane_ref.items() {
+                    let item_id = item.item_id();
+                    if live_item_ids.contains(&item_id)
+                        && !self.open_editor_subscriptions.contains_key(&item_id)
+                    {
+                        missing_handles.push((item_id, item.boxed_clone()));
+                    }
+                }
+            }
+            (live_pane_ids, missing_panes, missing_handles)
+        };
+        open_editors::retain_live_subscriptions(
+            &mut self.open_editor_pane_subscriptions,
+            &live_pane_ids,
+        );
+        for pane in missing_panes {
+            let pane_id = pane.entity_id();
+            let subscription = cx.subscribe_in(&pane, window, |this, pane, event, window, cx| {
+                match event {
+                    workspace::pane::Event::ChangeItemTitle => {
+                        this.sync_open_editors_for_pane(pane, window, cx);
+                    }
+                    workspace::pane::Event::ItemMoved => {
+                        this.sync_open_editors(window, cx);
+                    }
+                    _ => {}
+                }
+            });
+            self.open_editor_pane_subscriptions
+                .insert(pane_id, subscription);
+        }
+
+        let missing_ids: HashSet<EntityId> = missing_handles
+            .iter()
+            .map(|(item_id, _)| *item_id)
+            .collect();
+        entries.retain(|entry| {
+            self.open_editor_subscriptions.contains_key(&entry.item_id)
+                || missing_ids.contains(&entry.item_id)
+        });
+
+        let panel = cx.entity().downgrade();
+        for (item_id, item) in missing_handles {
+            let panel = panel.clone();
+            let subscription = item.subscribe_to_item_events(
+                window,
+                cx,
+                Box::new(move |event, window, cx| {
+                    if let workspace::item::ItemEvent::UpdateTab = event
+                        && let Some(panel) = panel.upgrade()
+                    {
+                        panel.update(cx, |panel, cx| {
+                            panel.refresh_open_editor_item(item_id, window, cx);
+                        });
+                    }
+                }),
+            );
+            self.open_editor_subscriptions.insert(item_id, subscription);
+        }
+
+        self.open_editors = entries;
+        // Group headers are only meaningful while rows keep their pane order:
+        // alphabetical ordering interleaves panes and would emit a header per row.
+        self.open_editors_grouped =
+            open_editors::should_group_open_editors(&self.open_editors, sort_order);
+
+        // Re-key the keyboard selection by item rather than by row index, so that
+        // inserting or removing a group header does not move it onto a different
+        // editor.
+        let selected_item_id = self.open_editors_selected.and_then(|selected| {
+            match self.open_editor_rows.get(selected) {
+                Some(open_editors::OpenEditorVirtualRow::Editor(entry)) => Some(entry.item_id),
+                _ => None,
+            }
+        });
+        self.open_editor_rows =
+            open_editors::build_open_editor_rows(&self.open_editors, self.open_editors_grouped);
+        self.open_editors_selected = selected_item_id.and_then(|item_id| {
+            self.open_editor_rows.iter().position(|row| {
+                matches!(
+                    row,
+                    open_editors::OpenEditorVirtualRow::Editor(entry) if entry.item_id == item_id
+                )
+            })
+        });
+        cx.notify();
+    }
+
+    fn sync_open_editors_for_pane(
+        &mut self,
+        pane: &Entity<workspace::Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = pane.entity_id();
+        let mut current = open_editors::collect_pane_open_editor_keys(pane.read(cx), cx);
+        if ProjectPanelSettings::get_global(cx).open_editors_sort_order
+            == ProjectPanelOpenEditorSortOrder::Alphabetical
+        {
+            current.sort_by(|a, b| {
+                open_editors::compare_open_editor_keys(
+                    (a.1.as_str(), a.2.as_str()),
+                    (b.1.as_str(), b.2.as_str()),
+                )
+            });
+        }
+        let existing_matches = {
+            let mut existing = self
+                .open_editors
+                .iter()
+                .filter(|entry| entry.pane.entity_id() == pane_id);
+            let mut matches = true;
+            for (item_id, sort_file_name, sort_path) in &current {
+                match existing.next() {
+                    Some(entry)
+                        if entry.item_id == *item_id
+                            && entry.sort_file_name == *sort_file_name
+                            && entry.sort_path == *sort_path => {}
+                    _ => {
+                        matches = false;
+                        break;
+                    }
+                }
+            }
+            matches && existing.next().is_none()
+        };
+        if !existing_matches {
+            self.sync_open_editors(window, cx);
+        }
+    }
+
+    fn refresh_open_editor_item(
+        &mut self,
+        item_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sort_key_changed = match self
+            .open_editors
+            .iter()
+            .find(|entry| entry.item_id == item_id)
+        {
+            Some(entry) => open_editors::find_item_handle(cx, entry)
+                .and_then(|item| {
+                    // `single_file_project_path` is not enough here: it flattens
+                    // away items without a project path, which would drop the
+                    // very `Untitled` buffers the admission rule accepts.
+                    if !open_editors::is_open_editor_item(item.as_ref(), cx) {
+                        return None;
+                    }
+                    let project_path = item.project_path(cx);
+                    let (sort_file_name, sort_path) = open_editors::open_editor_sort_keys(
+                        item.as_ref(),
+                        project_path.as_ref(),
+                        cx,
+                    );
+                    Some(sort_file_name != entry.sort_file_name || sort_path != entry.sort_path)
+                })
+                .unwrap_or(true),
+            None => true,
+        };
+        if sort_key_changed {
+            self.sync_open_editors(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn render_context_menu(&self) -> Option<impl IntoElement> {
+        self.context_menu.as_ref().map(|context_menu| {
+            deferred(
+                anchored()
+                    .position(context_menu.position)
+                    .when_some(context_menu.anchor, |anchored, anchor| {
+                        anchored.anchor(anchor)
+                    })
+                    .child(context_menu.menu.clone()),
+            )
+            .with_priority(3)
+        })
+    }
+
+    fn render_open_editors(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div();
+        };
+        let drag_and_drop = ProjectPanelSettings::get_global(cx).drag_and_drop;
+
+        let header = h_flex()
+            .id("open-editors-header")
+            .debug_selector(|| "open-editors-header".into())
+            .cursor_pointer()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(
+                Icon::new(if self.open_editors_collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .color(Color::Muted),
+            )
+            .child(Label::new("Open Editors").single_line().color(Color::Muted))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_open_editors_collapsed(cx);
+            }));
+
+        let mut section = v_flex()
+            .flex_none()
+            .when(drag_and_drop, |this| {
+                this.on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drag_move::<DraggedSelection>(cx.listener(|this, _, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(|this, _: &ExternalPaths, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(|this, _: &DraggedSelection, _, cx| {
+                    this.clear_drag_state(cx);
+                    cx.stop_propagation();
+                }))
+            })
+            .child(header);
+
+        // Cap the section so a long open-editors list cannot push the project
+        // entries list out of the panel; the section scrolls on its own.
+        if !self.open_editors_collapsed && !self.open_editor_rows.is_empty() {
+            let row_count = self.open_editor_rows.len();
+            section = section.child(
+                uniform_list(
+                    "open-editor-rows",
+                    row_count,
+                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                        let mut rendered = Vec::with_capacity(range.end - range.start);
+                        for row_index in range {
+                            rendered
+                                .push(this.render_open_editor_row(row_index, &workspace, cx));
+                        }
+                        rendered
+                    }),
+                )
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .max_h(px(240.))
+                .track_scroll(&self.open_editors_scroll_handle),
+            );
+        }
+
+        section
+    }
+
+    /// Renders one row of the virtualized list, which is either a pane group
+    /// header or an editor. Returns an empty element for rows whose item or pane
+    /// has gone away since the last structural sync.
+    fn render_open_editor_row(
+        &mut self,
+        row_index: usize,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = self.open_editor_rows.get(row_index).cloned() else {
+            return div().into_any_element();
+        };
+        match row {
+            open_editors::OpenEditorVirtualRow::Group {
+                pane_number,
+                item_count,
+            } => Self::render_open_editor_group_header(pane_number, item_count, cx)
+                .into_any_element(),
+            open_editors::OpenEditorVirtualRow::Editor(entry) => {
+                let Some(info) = ({
+                    let workspace_ref = workspace.read(cx);
+                    open_editors::open_editor_row_info(&workspace_ref, cx, &entry)
+                }) else {
+                    return div().into_any_element();
+                };
+                let selected = self.open_editors_selected == Some(row_index);
+                Self::render_open_editor_entry(&entry, &info, row_index, selected, cx)
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// A per-pane group header. Deliberately built from the same [`ListItem`]
+    /// spacing as editor rows so the uniform list's single measured row height
+    /// stays correct.
+    fn render_open_editor_group_header(
+        pane_number: usize,
+        item_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = ProjectPanelSettings::get_global(cx);
+        div()
+            .debug_selector(move || format!("open-editor-group-header-{}", pane_number))
+            .w_full()
+            .child(
+                ListItem::new(("open-editor-group", pane_number))
+                    .spacing(match settings.entry_spacing {
+                        ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                        ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+                    })
+                    .selectable(false)
+                    .child(
+                        Label::new(format!("Group {pane_number} ({item_count})"))
+                            .single_line()
+                            .color(Color::Muted),
+                    ),
+            )
+    }
+
+    fn render_open_editor_entry(
+        entry: &open_editors::OpenEditorEntry,
+        info: &open_editors::OpenEditorRowInfo,
+        row_index: usize,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = ProjectPanelSettings::get_global(cx);
+        let colors = get_item_color(false, cx);
+
+        // Key element state by item rather than row position so hover and
+        // close-button state stay attached to the editor when rows reorder.
+        let item_key = format!("{:?}", entry.item_id);
+        let row_id = SharedString::from(format!("open-editor-row-{}", item_key));
+        let item_id = SharedString::from(format!("open-editor-item-{}", item_key));
+        let close_button_id = SharedString::from(format!("open-editor-close-{}", item_key));
+        let hover_group = SharedString::from(format!("open-editor-hover-{}", item_key));
+
+        let title_color = if info.has_deleted_file {
+            Color::Disabled
+        } else if info.is_preview {
+            Color::Muted
+        } else {
+            Color::Default
+        };
+
+        let icon = if settings.file_icons {
+            open_editors::open_editor_icon_path(
+                info.project_path.as_ref(),
+                info.title.as_ref(),
+                entry.sort_file_name.as_str(),
+            )
+            .and_then(|path| FileIcons::get_icon(path, cx))
+        } else {
+            None
+        };
+
+        let entry_for_activate = entry.clone();
+        let entry_for_close = entry.clone();
+        let entry_for_context_menu = entry.clone();
+
+        div()
+            .id(row_id)
+            .debug_selector(move || format!("open-editor-row-{}", row_index))
+            .w_full()
+            .group(hover_group.clone())
+            .cursor_pointer()
+            .when(
+                info.is_active || selected,
+                |this| this.bg(colors.marked),
+            )
+            .hover(|style| style.bg(colors.hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_editors_selected = Some(row_index);
+                let Some(workspace) = this.workspace.upgrade() else {
+                    return;
+                };
+                workspace.update(cx, |workspace, cx| {
+                    open_editors::activate_open_editor(&entry_for_activate, workspace, window, cx);
+                });
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.deploy_open_editor_context_menu(
+                        entry_for_context_menu.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                ListItem::new(item_id)
+                    .spacing(match settings.entry_spacing {
+                        ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                        ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+                    })
+                    .selectable(false)
+                    .when_some(icon, |this, glyph| {
+                        this.start_slot(Icon::from_path(glyph).color(Color::Muted))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .overflow_hidden()
+                            .child(
+                                Label::new(info.title.clone())
+                                    .single_line()
+                                    .color(title_color),
+                            )
+                            // Only shown for file names shared by more than one
+                            // open editor, so unique names stay uncluttered.
+                            .when_some(entry.disambiguation_dir.clone(), |this, dir| {
+                                this.child(Label::new(dir).single_line().color(Color::Muted))
+                            }),
+                    )
+                    .end_slot(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_none()
+                            .pr_3()
+                            .when(info.is_dirty, |this| {
+                                this.child(Indicator::dot().color(Color::Muted))
+                            })
+                            .child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("open-editor-close-{}", row_index)
+                                    })
+                                    .visible_on_hover(hover_group)
+                                    .child(
+                                        IconButton::new(close_button_id, IconName::Close)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text("Close"))
+                                            .on_click(cx.listener(move |_this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                open_editors::close_open_editor(
+                                                    &entry_for_close,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn clear_drag_state(&mut self, cx: &mut Context<Self>) {
         let had_drag_state = self.drag_target_entry.take().is_some()
             | self.folded_directory_drag_target.take().is_some()
@@ -5351,6 +6411,7 @@ impl ProjectPanel {
                     if let Some(entry_id) = last_succeed {
                         project_panel
                             .update_in(cx, |project_panel, window, cx| {
+                                project_panel.open_editors_selected = None;
                                 project_panel.selection = Some(SelectedEntry {
                                     worktree_id,
                                     entry_id,
@@ -6589,6 +7650,7 @@ impl ProjectPanel {
                                 }
                             }
 
+                            project_panel.open_editors_selected = None;
                             project_panel.selection = Some(clicked_entry);
                             if !project_panel.marked_entries.contains(&clicked_entry) {
                                 project_panel.marked_entries.push(clicked_entry);
@@ -6598,6 +7660,7 @@ impl ProjectPanel {
                         if event.click_count() > 1 {
                             project_panel.split_entry(entry_id, false, None, cx);
                         } else {
+                            project_panel.open_editors_selected = None;
                             project_panel.selection = Some(selection);
                             if let Some(position) = project_panel
                                 .marked_entries
@@ -7316,6 +8379,7 @@ impl ProjectPanel {
                 anyhow::bail!("can't reveal an ignored entry in the project panel");
             }
 
+            self.open_editors_selected = None;
             self.selection = Some(SelectedEntry {
                 worktree_id,
                 entry_id,
@@ -7581,6 +8645,14 @@ impl Render for ProjectPanel {
         }
 
         let has_worktree = !self.state.visible_entries.is_empty();
+        // Gated here as well as in `sync_open_editors` so that turning the setting
+        // off hides the section on the very next frame.
+        let open_editors_section = if self.open_editors_enabled(cx) && !self.open_editors.is_empty()
+        {
+            Some(self.render_open_editors(cx))
+        } else {
+            None
+        };
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -7614,7 +8686,6 @@ impl Render for ProjectPanel {
                 .iter()
                 .map(|worktree| worktree.entries.len())
                 .sum();
-
             fn handle_drag_move<T: 'static>(
                 this: &mut ProjectPanel,
                 e: &DragMoveEvent<T>,
@@ -7780,8 +8851,17 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .size_full()
+                        .when_some(open_editors_section, |this, section| this.child(section))
                         .child(
-                            uniform_list("entries", item_count, {
+                            v_flex()
+                                .id("project-panel-entries")
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
                                     this.rendered_entries_len = range.end - range.start;
                                     let mut items = Vec::with_capacity(this.rendered_entries_len);
@@ -8168,35 +9248,25 @@ impl Render for ProjectPanel {
                                     ))
                                 }),
                         )
-                        .size_full(),
+                        .custom_scrollbars(
+                            {
+                                let mut scrollbars =
+                                    Scrollbars::for_settings::<ProjectPanelScrollbarProxy>()
+                                        .tracked_scroll_handle(&self.scroll_handle);
+                                if horizontal_scroll {
+                                    scrollbars = scrollbars.with_track_along(
+                                        ScrollAxes::Horizontal,
+                                        cx.theme().colors().panel_background,
+                                    );
+                                }
+                                scrollbars.notify_content()
+                            },
+                            window,
+                            cx,
+                        ),
+                    ),
                 )
-                .custom_scrollbars(
-                    {
-                        let mut scrollbars =
-                            Scrollbars::for_settings::<ProjectPanelScrollbarProxy>()
-                                .tracked_scroll_handle(&self.scroll_handle);
-                        if horizontal_scroll {
-                            scrollbars = scrollbars.with_track_along(
-                                ScrollAxes::Horizontal,
-                                cx.theme().colors().panel_background,
-                            );
-                        }
-                        scrollbars.notify_content()
-                    },
-                    window,
-                    cx,
-                )
-                .children(self.context_menu.as_ref().map(|context_menu| {
-                    deferred(
-                        anchored()
-                            .position(context_menu.position)
-                            .when_some(context_menu.anchor, |anchored, anchor| {
-                                anchored.anchor(anchor)
-                            })
-                            .child(context_menu.menu.clone()),
-                    )
-                    .with_priority(3)
-                }))
+                .children(self.render_context_menu())
         } else {
             let focus_handle = self.focus_handle(cx);
             let workspace = self.workspace.clone();
@@ -8205,6 +9275,7 @@ impl Render for ProjectPanel {
             v_flex()
                 .id("empty-project_panel-wrapper")
                 .size_full()
+                .when_some(open_editors_section, |this, section| this.child(section))
                 .child(
                     ProjectEmptyState::new(
                         "Project Panel",
@@ -8256,6 +9327,7 @@ impl Render for ProjectPanel {
                         ))
                     })
                 })
+                .children(self.render_context_menu())
         }
     }
 }

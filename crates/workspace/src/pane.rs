@@ -342,6 +342,7 @@ pub enum Event {
     },
     ItemPinned,
     ItemUnpinned,
+    ItemMoved,
     JoinAll,
     JoinIntoNext,
     ChangeItemTitle,
@@ -388,6 +389,7 @@ impl fmt::Debug for Event {
                 .finish(),
             Event::ItemPinned => f.write_str("ItemPinned"),
             Event::ItemUnpinned => f.write_str("ItemUnpinned"),
+            Event::ItemMoved => f.write_str("ItemMoved"),
         }
     }
 }
@@ -1308,6 +1310,8 @@ impl Pane {
 
                     if removed_item.item_id() != item.item_id() {
                         replaces_existing_item_in_pane = true;
+                    } else if insertion_index != existing_item_index {
+                        cx.emit(Event::ItemMoved);
                     }
                 }
 
@@ -1565,6 +1569,7 @@ impl Pane {
         }
 
         self.items.swap(index, index - 1);
+        cx.emit(Event::ItemMoved);
         self.activate_item(index - 1, true, true, window, cx);
     }
 
@@ -1580,6 +1585,7 @@ impl Pane {
         }
 
         self.items.swap(index, index + 1);
+        cx.emit(Event::ItemMoved);
         self.activate_item(index + 1, true, true, window, cx);
     }
 

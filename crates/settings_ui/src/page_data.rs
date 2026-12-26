@@ -5508,7 +5508,7 @@ fn window_and_layout_page() -> SettingsPage {
 }
 
 fn panels_page() -> SettingsPage {
-    fn project_panel_section() -> [SettingsPageItem; 30] {
+    fn project_panel_section() -> [SettingsPageItem; 32] {
         [
             SettingsPageItem::SectionHeader("Project Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5989,6 +5989,46 @@ fn panels_page() -> SettingsPage {
                             .project_panel
                             .get_or_insert_default()
                             .git_status_indicator = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Open Editors",
+                description: "Show the \"Open Editors\" section above the project panel entries.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("project_panel.open_editors"),
+                    pick: |settings_content| {
+                        settings_content.project_panel.as_ref()?.open_editors.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .project_panel
+                            .get_or_insert_default()
+                            .open_editors = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Open Editors Sort Order",
+                description: "How to order the entries in the \"Open Editors\" section.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("project_panel.open_editors_sort_order"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project_panel
+                            .as_ref()?
+                            .open_editors_sort_order
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project_panel.get_or_insert_default().open_editors_sort_order =
+                            value;
                     },
                 }),
                 metadata: None,

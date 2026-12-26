@@ -3,9 +3,9 @@ use gpui::Pixels;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
-    DockSide, FolderIndicator, IntoGpui, ProjectPanelEntrySpacing, ProjectPanelSortMode,
-    ProjectPanelSortOrder, ProjectPanelTitleTooltipDelay, RegisterSetting, Settings,
-    ShowDiagnostics, ShowIndentGuides,
+    DockSide, FolderIndicator, IntoGpui, ProjectPanelEntrySpacing,
+    ProjectPanelOpenEditorSortOrder, ProjectPanelSortMode, ProjectPanelSortOrder,
+    ProjectPanelTitleTooltipDelay, RegisterSetting, Settings, ShowDiagnostics, ShowIndentGuides,
 };
 use ui::scrollbars::{ScrollbarVisibility, ShowScrollbar};
 
@@ -37,6 +37,8 @@ pub struct ProjectPanelSettings {
     pub sort_order: ProjectPanelSortOrder,
     pub diagnostic_badges: bool,
     pub git_status_indicator: bool,
+    pub open_editors: bool,
+    pub open_editors_sort_order: ProjectPanelOpenEditorSortOrder,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -145,6 +147,8 @@ impl Settings for ProjectPanelSettings {
             sort_order: project_panel.sort_order.unwrap(),
             diagnostic_badges: project_panel.diagnostic_badges.unwrap(),
             git_status_indicator: project_panel.git_status_indicator.unwrap(),
+            open_editors: project_panel.open_editors.unwrap(),
+            open_editors_sort_order: project_panel.open_editors_sort_order.unwrap(),
         }
     }
 }
