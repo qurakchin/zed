@@ -902,11 +902,12 @@ impl VsCodeSettings {
             auto_open: None,
             diagnostic_badges: None,
             git_status_indicator: None,
-            // VS Code always lists the editors that are open in the Explorer's
-            // "Open Editors" view, so importing turns the section on. There is
-            // no VS Code setting for its ordering: that view follows the order
-            // in which the editors were opened, which is `pane_order`.
-            open_editors: Some(true),
+            // VS Code controls the Explorer's "Open Editors" view via
+            // `explorer.openEditors.visible` (0 hides it, >0 shows it).
+            // There is no VS Code setting for sort order (it follows pane order).
+            open_editors: self
+                .read_usize("explorer.openEditors.visible")
+                .map(|visible| visible > 0),
             open_editors_sort_order: None,
         };
 
@@ -1352,6 +1353,28 @@ mod tests {
             let mut unchanged = inherited.clone();
             unchanged.merge_from(&imported.project.all_languages);
             assert_eq!(unchanged.edit_predictions, inherited.edit_predictions);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_open_editors() -> Result<()> {
+        for (vscode_json, expected) in [
+            (r#"{"explorer.openEditors.visible": 9}"#, Some(true)),
+            (r#"{"explorer.openEditors.visible": 0}"#, Some(false)),
+            (r#"{}"#, None),
+        ] {
+            let imported =
+                VsCodeSettings::from_str(vscode_json, VsCodeSettingsSource::VsCode)?
+                    .settings_content();
+            assert_eq!(
+                imported
+                    .project_panel
+                    .as_ref()
+                    .and_then(|panel| panel.open_editors),
+                expected,
+                "unexpected open_editors for {vscode_json}"
+            );
         }
         Ok(())
     }

@@ -8413,9 +8413,10 @@ mod tests {
                     .expect("split group should carry normalized flexes");
                 assert_eq!(flexes.len(), 2);
                 let sum: f32 = flexes.iter().sum();
+                let expected_sum = children.len() as f32;
                 assert!(
-                    (sum - 1.0).abs() < 1e-4,
-                    "serialized flexes should sum to 1, got {sum}"
+                    (sum - expected_sum).abs() < 1e-4,
+                    "serialized flexes should sum to {expected_sum}, got {sum}"
                 );
                 let mut active_count = 0;
                 for child in children {

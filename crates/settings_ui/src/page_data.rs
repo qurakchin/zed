@@ -6648,6 +6648,63 @@ fn panels_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tab Bar Layout",
+                description: "The layout of the terminal panel's tab bar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tab_bar_layout"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.tab_bar_layout.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tab_bar_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tab Bar Side",
+                description: "Which side of the terminal panel the vertical tab bar is placed on.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tab_bar_side"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.tab_bar_side.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tab_bar_side = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Tab Bar Width",
+                description: "The width of the vertical terminal tab bar in pixels (clamped to 120-480; non-finite values fall back to 180, capped at 50% of the panel width).",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.tab_bar_width"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.tab_bar_width.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .tab_bar_width = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
         ]
     }
 
@@ -6885,63 +6942,6 @@ fn panels_page() -> SettingsPage {
                             .outline_panel
                             .get_or_insert_default()
                             .multi_buffer_hide_symbols = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Tab Bar Layout",
-                description: "The layout of the terminal panel's tab bar.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("terminal.tab_bar_layout"),
-                    pick: |settings_content| {
-                        settings_content.terminal.as_ref()?.tab_bar_layout.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .terminal
-                            .get_or_insert_default()
-                            .tab_bar_layout = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Tab Bar Side",
-                description: "Which side of the terminal panel the vertical tab bar is placed on.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("terminal.tab_bar_side"),
-                    pick: |settings_content| {
-                        settings_content.terminal.as_ref()?.tab_bar_side.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .terminal
-                            .get_or_insert_default()
-                            .tab_bar_side = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Tab Bar Width",
-                description: "The width of the vertical terminal tab bar in pixels (clamped to 120-480; non-finite values fall back to 180, capped at 50% of the panel width).",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("terminal.tab_bar_width"),
-                    pick: |settings_content| {
-                        settings_content.terminal.as_ref()?.tab_bar_width.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .terminal
-                            .get_or_insert_default()
-                            .tab_bar_width = value;
                     },
                 }),
                 metadata: None,
