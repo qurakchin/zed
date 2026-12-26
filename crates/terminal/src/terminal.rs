@@ -662,7 +662,11 @@ pub fn insert_zed_terminal_env(
 ///Upward flowing events, for changing the title and such
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The effective tab title changed. Not emitted while a task label or a
+    /// title override shadows the OSC title, since the displayed title cannot change.
     TitleChanged,
+    /// The cached OSC title changed. Repeated identical titles are deduplicated
+    /// and do not re-emit this event.
     BreadcrumbsChanged,
     OutputReplaced,
     CloseTerminal,
@@ -1537,7 +1541,9 @@ pub struct Terminal {
     pub last_content: Content,
     pub selection_head: Option<Point>,
 
-    pub breadcrumb_text: String,
+    /// Cached sanitized, trimmed, and length-capped title (written via
+    /// `process_event` or `set_breadcrumb_text`) shared by tab titles and breadcrumbs.
+    breadcrumb_text: String,
     title_override: Option<String>,
     scroll_px: Pixels,
     next_link_id: usize,
@@ -1634,6 +1640,71 @@ const FIND_HYPERLINK_THROTTLE: Duration = Duration::from_millis(100);
 /// clipboard. Mirrors the drag threshold used by gpui's `div` element.
 const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 
+/// Maximum number of Unicode scalar values retained for OSC and custom titles.
+/// `vte`'s `osc_raw` buffer (when its `std` feature is enabled) and
+/// `alacritty_terminal::Term::title` / `title_stack` have no length cap, so
+/// this cap limits retained title memory and rendering cost after dispatch;
+/// bounding parser memory before dispatch requires changing `vte` or
+/// `alacritty_terminal`.
+const SANITIZED_TITLE_MAX_CHARS: usize = 256;
+
+/// Maximum character count used when truncating a terminal title for display in
+/// content-sized tabs (horizontal tab bars, drag ghosts). Width-bounded tab
+/// containers (vertical strips, the tab switcher) truncate at the container
+/// edge instead and pass the full title through.
+pub const MAX_TAB_TITLE_LEN: usize = 25;
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_stripped_title_char(character: char) -> bool {
+    character.is_control()
+        || is_bidi_control(character)
+        || matches!(character, '\u{200b}' | '\u{feff}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Strips Unicode control characters (C0, DEL, C1), bidi controls, and
+/// zero-width/line-separator format characters (`U+200B`, `U+FEFF`, `U+2028`,
+/// `U+2029`) while preserving ZWJ (`U+200D`), trims leading whitespace, keeps
+/// at most `SANITIZED_TITLE_MAX_CHARS` Unicode scalar values (UTF-8 safe), and
+/// trims trailing whitespace after truncation.
+pub fn sanitize_osc_title(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len().min(SANITIZED_TITLE_MAX_CHARS));
+    let mut char_count = 0;
+    let mut started = false;
+    for character in raw.chars() {
+        if is_stripped_title_char(character) {
+            continue;
+        }
+        if !started {
+            if character.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+        sanitized.push(character);
+        char_count += 1;
+        if char_count == SANITIZED_TITLE_MAX_CHARS {
+            break;
+        }
+    }
+    let trimmed_len = sanitized.trim_end().len();
+    sanitized.truncate(trimmed_len);
+    sanitized
+}
+
+/// Whether an incoming OSC title is just the shell executable path that
+/// Windows routinely reports on startup and should not surface in breadcrumbs
+/// or the tab title.
+#[cfg(any(windows, test))]
+fn is_default_shell_title(shell_program: Option<&str>, title: &str) -> bool {
+    !title.is_empty() && shell_program == Some(title)
+}
+
 impl Terminal {
     fn process_pty_event(&mut self, event: PtyEvent, cx: &mut Context<Self>) {
         match event {
@@ -1651,21 +1722,39 @@ impl Terminal {
                 // ignore default shell program title change as windows always sends those events
                 // and it would end up showing the shell executable path in breadcrumbs
                 #[cfg(windows)]
-                if self
-                    .shell_program
-                    .as_ref()
-                    .map(|e| *e == title)
-                    .unwrap_or(false)
-                {
+                if is_default_shell_title(self.shell_program.as_deref(), &title) {
                     return;
                 }
 
-                self.breadcrumb_text = title;
-                cx.emit(Event::BreadcrumbsChanged);
+                // Third-party `vte::Parser`'s `osc_raw` and `alacritty_terminal::Term::title`/
+                // `title_stack` are unbounded; sanitization and length capping apply here
+                // when writing `breadcrumb_text`.
+                let sanitized = sanitize_osc_title(&title);
+                // Deduplicate on the sanitized title: repeated OSC payloads (e.g. a
+                // spinner re-announcing the same title every animation frame) must not
+                // re-emit change events. `TitleChanged` additionally stays suppressed
+                // while a task label or title override shadows the OSC title, since
+                // the displayed tab title cannot change.
+                let breadcrumbs_changed = sanitized != self.breadcrumb_text;
+                self.breadcrumb_text = sanitized;
+                if breadcrumbs_changed {
+                    cx.emit(Event::BreadcrumbsChanged);
+                    if self.task.is_none() && self.title_override.is_none() {
+                        cx.emit(Event::TitleChanged);
+                    }
+                }
             }
             TerminalBackendEvent::ResetTitle => {
-                self.breadcrumb_text = String::new();
-                cx.emit(Event::BreadcrumbsChanged);
+                // An effective title disappearing is itself a title change; without
+                // the event the tab would keep showing the stale title. Resets without
+                // a title to clear change nothing and stay quiet.
+                if !self.breadcrumb_text.is_empty() {
+                    self.breadcrumb_text.clear();
+                    cx.emit(Event::BreadcrumbsChanged);
+                    if self.task.is_none() && self.title_override.is_none() {
+                        cx.emit(Event::TitleChanged);
+                    }
+                }
             }
             TerminalBackendEvent::ClipboardStore(data) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(data))
@@ -2039,6 +2128,7 @@ impl Terminal {
         self.mouse_down_position = None;
         self.matches.clear();
         self.selection_head = None;
+        let had_title = !self.breadcrumb_text.is_empty();
         self.breadcrumb_text.clear();
         self.scroll_px = px(0.);
         self.next_link_id = 0;
@@ -2054,7 +2144,14 @@ impl Terminal {
         self.pending_cwd_boundary = None;
         self.write_output(bytes, cx);
         cx.emit(Event::BlinkChanged(cursor_blinking(&self.term.lock())));
-        cx.emit(Event::BreadcrumbsChanged);
+        // Same dedup as the OSC title paths: only the title actually disappearing
+        // re-emits; replacing output of an already titleless terminal stays quiet.
+        if had_title {
+            cx.emit(Event::BreadcrumbsChanged);
+            if self.task.is_none() && self.title_override.is_none() {
+                cx.emit(Event::TitleChanged);
+            }
+        }
         cx.emit(Event::NewNavigationTarget(None));
         cx.emit(Event::OutputReplaced);
         Ok(())
@@ -3076,12 +3173,23 @@ impl Terminal {
         history_size.saturating_add(line)
     }
 
+    pub fn breadcrumb_text(&self) -> &str {
+        &self.breadcrumb_text
+    }
+
+    /// Update the cached terminal title from a display provider.
+    ///
+    /// Applies the same sanitization and length cap as OSC title updates.
+    /// Callers are responsible for emitting the appropriate change events.
+    pub fn set_breadcrumb_text(&mut self, text: &str) {
+        self.breadcrumb_text = sanitize_osc_title(text);
+    }
+
     pub fn title(&self, truncate: bool) -> String {
-        const MAX_CHARS: usize = 25;
         match &self.task {
             Some(task_state) => {
                 if truncate {
-                    truncate_and_trailoff(&task_state.spawned_task.label, MAX_CHARS)
+                    truncate_and_trailoff(&task_state.spawned_task.label, MAX_TAB_TITLE_LEN)
                 } else {
                     task_state.spawned_task.full_label.clone()
                 }
@@ -3090,6 +3198,16 @@ impl Terminal {
                 .title_override
                 .as_ref()
                 .map(|title_override| title_override.to_string())
+                .or_else(|| {
+                    if self.breadcrumb_text.is_empty() {
+                        return None;
+                    }
+                    Some(if truncate {
+                        truncate_and_trailoff(&self.breadcrumb_text, MAX_TAB_TITLE_LEN)
+                    } else {
+                        self.breadcrumb_text.clone()
+                    })
+                })
                 .unwrap_or_else(|| match &self.terminal_type {
                     TerminalType::Pty { info, .. } => info
                         .current
@@ -3114,8 +3232,8 @@ impl Terminal {
                             );
                             let (process_file, process_name) = if truncate {
                                 (
-                                    truncate_and_trailoff(&process_file, MAX_CHARS),
-                                    truncate_and_trailoff(&process_name, MAX_CHARS),
+                                    truncate_and_trailoff(&process_file, MAX_TAB_TITLE_LEN),
+                                    truncate_and_trailoff(&process_name, MAX_TAB_TITLE_LEN),
                                 )
                             } else {
                                 (process_file, process_name)
@@ -3732,7 +3850,7 @@ pub fn rgba_color(r: u8, g: u8, b: u8) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use super::*;
     use crate::{
@@ -5211,6 +5329,115 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_replace_display_output_clears_active_title_and_emits_title_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if *event == Event::TitleChanged {
+                    *title_changed.borrow_mut() += 1;
+                }
+            })
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;active\x07", cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.breadcrumb_text, "active");
+            assert_eq!(terminal.title(true), "active");
+        });
+        assert_eq!(*title_changed.borrow(), 1);
+
+        // Replacing output after an active title took effect must clear it and notify once.
+        terminal.update(cx, |terminal, cx| {
+            terminal
+                .replace_display_output(b"fresh", cx)
+                .expect("replace");
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.get_content().trim(), "fresh");
+            assert!(terminal.breadcrumb_text.is_empty());
+            assert_eq!(terminal.title(true), "Terminal");
+        });
+        assert_eq!(*title_changed.borrow(), 2);
+
+        // Replacing again with no active title must not emit a spurious TitleChanged.
+        terminal.update(cx, |terminal, cx| {
+            terminal
+                .replace_display_output(b"again", cx)
+                .expect("replace");
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 2);
+
+        // Queued stale title plus immediate replace must drop the queued event without
+        // emitting TitleChanged for the discarded title.
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;queued-stale\x07", cx);
+            terminal
+                .replace_display_output(b"clean", cx)
+                .expect("replace");
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.get_content().trim(), "clean");
+            assert!(terminal.breadcrumb_text.is_empty());
+            assert_eq!(terminal.title(true), "Terminal");
+        });
+        assert_eq!(*title_changed.borrow(), 2);
+    }
+
+    #[gpui::test]
+    async fn test_osc_title_is_isolated_between_terminals(cx: &mut TestAppContext) {
+        let first = display_only_terminal(cx);
+        let second = display_only_terminal(cx);
+        let first_changes = Rc::new(RefCell::new(0));
+        let second_changes = Rc::new(RefCell::new(0));
+        let _subscriptions = cx.update(|cx| {
+            let first_changes = first_changes.clone();
+            let first_subscription = cx.subscribe(&first, move |_, event: &Event, _| {
+                if *event == Event::TitleChanged {
+                    *first_changes.borrow_mut() += 1;
+                }
+            });
+            let second_changes = second_changes.clone();
+            let second_subscription = cx.subscribe(&second, move |_, event: &Event, _| {
+                if *event == Event::TitleChanged {
+                    *second_changes.borrow_mut() += 1;
+                }
+            });
+            (first_subscription, second_subscription)
+        });
+
+        first.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("alpha".to_string()), cx);
+        });
+        second.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("beta".to_string()), cx);
+        });
+        cx.run_until_parked();
+
+        first.read_with(cx, |terminal, _| assert_eq!(terminal.title(true), "alpha"));
+        second.read_with(cx, |terminal, _| assert_eq!(terminal.title(true), "beta"));
+        assert_eq!(*first_changes.borrow(), 1);
+        assert_eq!(*second_changes.borrow(), 1);
+
+        // Repeating the first title in the first terminal stays deduplicated and
+        // does not affect the second terminal's event stream.
+        first.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("alpha".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*first_changes.borrow(), 1);
+        assert_eq!(*second_changes.borrow(), 1);
+    }
+
+    #[gpui::test]
     async fn test_write_output_is_independent_of_chunk_boundaries(cx: &mut TestAppContext) {
         let bytes = b"A\nB\rC\r\n\x1b[31mR\xc3\xa9\x1b[0m\x1b[2;6HX";
         let whole = written_content(&[bytes], cx);
@@ -6606,5 +6833,437 @@ mod tests {
 
         assert!(terminal.cwd_history.is_empty());
         assert_eq!(terminal.pending_cwd_boundary, None);
+    }
+
+    #[test]
+    fn test_sanitize_osc_title_strips_control_and_bidi_and_trims() {
+        assert_eq!(sanitize_osc_title("  foo  "), "foo");
+        assert_eq!(sanitize_osc_title("\u{1f}foo\u{1f}bar"), "foobar");
+        assert_eq!(sanitize_osc_title("\u{0}\t\n\r\u{1f} a\u{1f}b "), "ab");
+        assert_eq!(sanitize_osc_title("a\u{7f}b\u{80}c\u{85}d\u{9b}e\u{9f}f"), "abcdef");
+        assert_eq!(
+            sanitize_osc_title(
+                "a\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}b"
+            ),
+            "ab"
+        );
+        assert_eq!(sanitize_osc_title("\u{1f}\u{7f}\u{9f}\u{202e}"), "");
+        assert_eq!(
+            sanitize_osc_title("a\u{200b}b\u{feff}c\u{2028}d\u{2029}e"),
+            "abcde"
+        );
+        assert_eq!(sanitize_osc_title("\u{200b}\u{feff}\u{2028}\u{2029}"), "");
+        assert_eq!(sanitize_osc_title("👨\u{200d}💻"), "👨\u{200d}💻");
+        assert_eq!(sanitize_osc_title("   "), "");
+        assert_eq!(sanitize_osc_title(""), "");
+    }
+
+    #[test]
+    fn test_is_default_shell_title_matches_only_exact_program_path() {
+        assert!(is_default_shell_title(
+            Some("C:\\Windows\\System32\\cmd.exe"),
+            "C:\\Windows\\System32\\cmd.exe"
+        ));
+        assert!(!is_default_shell_title(
+            Some("C:\\Windows\\System32\\cmd.exe"),
+            "C:\\Windows\\System32\\cmd.exe - title"
+        ));
+        assert!(!is_default_shell_title(None, "cmd.exe"));
+        assert!(!is_default_shell_title(Some(""), ""));
+    }
+
+    #[test]
+    fn test_sanitize_osc_title_truncates_by_chars() {
+        let long_ascii = "a".repeat(300);
+        assert_eq!(
+            sanitize_osc_title(&long_ascii).chars().count(),
+            SANITIZED_TITLE_MAX_CHARS
+        );
+
+        let long_multibyte = "é".repeat(300);
+        let sanitized = sanitize_osc_title(&long_multibyte);
+        assert_eq!(sanitized.chars().count(), SANITIZED_TITLE_MAX_CHARS);
+        assert!(sanitized.chars().all(|character| character == 'é'));
+
+        assert_eq!(
+            sanitize_osc_title(&"a".repeat(SANITIZED_TITLE_MAX_CHARS)),
+            "a".repeat(SANITIZED_TITLE_MAX_CHARS)
+        );
+    }
+
+    #[test]
+    fn test_sanitize_osc_title_trims_before_and_after_truncating() {
+        // Leading whitespace and stripped control chars must not consume the
+        // 256-char budget.
+        let raw = format!("{}{}", " ".repeat(10), "a".repeat(250));
+        let sanitized = sanitize_osc_title(&raw);
+        assert_eq!(sanitized.chars().count(), 250);
+        assert!(sanitized.chars().all(|character| character == 'a'));
+
+        let raw_with_c0 = format!("{}{}", "\u{1f}".repeat(10), "b".repeat(250));
+        assert_eq!(sanitize_osc_title(&raw_with_c0), "b".repeat(250));
+
+        // Spaces that land at the truncation boundary must be trimmed off.
+        let raw_with_trailing_at_cap = format!("{}    {}", "a".repeat(254), "b".repeat(10));
+        assert_eq!(sanitize_osc_title(&raw_with_trailing_at_cap), "a".repeat(254));
+
+        let raw_multibyte_trailing_at_cap = format!("{}  z", "é".repeat(255));
+        assert_eq!(
+            sanitize_osc_title(&raw_multibyte_trailing_at_cap),
+            "é".repeat(255)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_osc_title_is_sanitized_and_capped_on_write(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if *event == Event::TitleChanged {
+                    *title_changed.borrow_mut() += 1;
+                }
+            })
+        });
+
+        let payload = format!("  \u{1f}\u{7f}\u{9f}\u{202e}{}    extra  ", "é".repeat(254));
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title(payload), cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.breadcrumb_text, "é".repeat(254));
+            assert_eq!(terminal.title(false), "é".repeat(254));
+            assert_eq!(terminal.title(true), "é".repeat(25) + "…");
+        });
+        assert_eq!(*title_changed.borrow(), 1);
+
+        // Oversized titles are capped when written so breadcrumb_text cannot grow unbounded.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("a".repeat(10_000)), cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.breadcrumb_text.len(), SANITIZED_TITLE_MAX_CHARS);
+            assert_eq!(terminal.title(false).len(), SANITIZED_TITLE_MAX_CHARS);
+        });
+        assert_eq!(*title_changed.borrow(), 2);
+
+        // Raw OSC sequences containing DEL, UTF-8 C1, and bidi controls are stripped on write.
+        let osc_bytes = "\x1b]0;safe\u{7f}\u{9b}\u{202e}name\x07".as_bytes();
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(osc_bytes, cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.breadcrumb_text, "safename");
+            assert_eq!(terminal.title(false), "safename");
+        });
+        assert_eq!(*title_changed.borrow(), 3);
+
+        // A payload that sanitizes to empty clears an active title and notifies once.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(
+                TerminalBackendEvent::Title("\u{202e}\u{7f}\u{9f}  ".to_string()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.breadcrumb_text.is_empty());
+            assert_eq!(terminal.title(true), "Terminal");
+        });
+        assert_eq!(*title_changed.borrow(), 4);
+    }
+
+    #[test]
+    fn test_title_falls_back_when_osc_title_is_blank() {
+        let mut terminal = make_display_only_terminal();
+        terminal.set_breadcrumb_text("   \u{1f} ");
+        assert!(terminal.breadcrumb_text().is_empty());
+        assert_eq!(terminal.title(true), "Terminal");
+        assert_eq!(terminal.title(false), "Terminal");
+
+        terminal.set_breadcrumb_text(" \u{202e}\u{200b}\u{feff}\u{2028}\u{2029} ");
+        assert!(terminal.breadcrumb_text().is_empty());
+        assert_eq!(terminal.title(true), "Terminal");
+        assert_eq!(terminal.title(false), "Terminal");
+
+        let empty_terminal = make_display_only_terminal();
+        assert_eq!(empty_terminal.title(true), "Terminal");
+    }
+
+    #[test]
+    fn test_title_truncates_long_osc_title_safely() {
+        let mut terminal = make_display_only_terminal();
+        terminal.breadcrumb_text = "x".repeat(100);
+        let truncated = terminal.title(true);
+        assert_eq!(truncated, "x".repeat(25) + "…");
+        assert_eq!(truncated.chars().count(), 26);
+        assert_eq!(terminal.title(false), "x".repeat(100));
+
+        let mut multibyte_terminal = make_display_only_terminal();
+        multibyte_terminal.breadcrumb_text = "é".repeat(30);
+        assert_eq!(multibyte_terminal.title(true), "é".repeat(25) + "…");
+    }
+
+    #[test]
+    fn test_title_prefers_title_override_over_osc_title() {
+        let mut terminal = make_display_only_terminal();
+        terminal.title_override = Some("Override".to_string());
+        terminal.breadcrumb_text = "osc title".to_string();
+        assert_eq!(terminal.title(true), "Override");
+        assert_eq!(terminal.title(false), "Override");
+    }
+
+    #[test]
+    fn test_title_prefers_task_label_over_osc_title() {
+        let mut terminal = make_display_only_terminal();
+        let (_completion_tx, completion_rx) = async_channel::bounded(1);
+        terminal.task = Some(TaskState {
+            status: TaskStatus::Running,
+            completion_rx,
+            spawned_task: SpawnInTerminal {
+                label: "My Task".to_string(),
+                full_label: "My Task".to_string(),
+                ..Default::default()
+            },
+        });
+        terminal.breadcrumb_text = "osc title".to_string();
+        assert_eq!(terminal.title(true), "My Task");
+        assert_eq!(terminal.title(false), "My Task");
+    }
+
+    #[gpui::test]
+    async fn test_osc_title_from_parser_sets_tab_title_and_emits_title_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let breadcrumbs_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            let breadcrumbs_changed = breadcrumbs_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| match event {
+                Event::TitleChanged => *title_changed.borrow_mut() += 1,
+                Event::BreadcrumbsChanged => *breadcrumbs_changed.borrow_mut() += 1,
+                _ => {}
+            })
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;foo\x07", cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.breadcrumb_text, "foo");
+            assert_eq!(terminal.title(true), "foo");
+        });
+        assert_eq!(*title_changed.borrow(), 1);
+        assert_eq!(*breadcrumbs_changed.borrow(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_repeated_osc_title_emits_title_changed_only_on_change(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let breadcrumbs_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            let breadcrumbs_changed = breadcrumbs_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| match event {
+                Event::TitleChanged => *title_changed.borrow_mut() += 1,
+                Event::BreadcrumbsChanged => *breadcrumbs_changed.borrow_mut() += 1,
+                _ => {}
+            })
+        });
+
+        // First title: both events fire.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("foo".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 1);
+        assert_eq!(*breadcrumbs_changed.borrow(), 1);
+
+        // Identical payload: fully deduplicated, no events at all.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("foo".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 1);
+        assert_eq!(*breadcrumbs_changed.borrow(), 1);
+
+        // Same title with different raw padding: sanitizes to the same effective
+        // title, so still fully deduplicated.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("  foo  ".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 1);
+        assert_eq!(*breadcrumbs_changed.borrow(), 1);
+
+        // Spinner-style frame updates: every effective change emits TitleChanged.
+        for frame in ["⠋", "⠙", "⠹"] {
+            terminal.update(cx, |terminal, cx| {
+                terminal.process_event(TerminalBackendEvent::Title(frame.to_string()), cx);
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(*title_changed.borrow(), 4);
+        assert_eq!(*breadcrumbs_changed.borrow(), 4);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.title(true), "⠹");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reset_title_clears_title_and_emits_title_changed(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let breadcrumbs_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            let breadcrumbs_changed = breadcrumbs_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| match event {
+                Event::TitleChanged => *title_changed.borrow_mut() += 1,
+                Event::BreadcrumbsChanged => *breadcrumbs_changed.borrow_mut() += 1,
+                _ => {}
+            })
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("foo".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 1);
+
+        // Reset with an effective title present: clears and re-emits so the tab
+        // falls back instead of keeping the stale title.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::ResetTitle, cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.breadcrumb_text.is_empty());
+            assert_eq!(terminal.title(true), "Terminal");
+        });
+        assert_eq!(*title_changed.borrow(), 2);
+        assert_eq!(*breadcrumbs_changed.borrow(), 2);
+
+        // Reset without a prior effective title: fully deduplicated, no events.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::ResetTitle, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 2);
+        assert_eq!(*breadcrumbs_changed.borrow(), 2);
+    }
+
+    #[gpui::test]
+    async fn test_blank_osc_title_does_not_emit_title_changed(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let title_changed = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|cx| {
+            let title_changed = title_changed.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if *event == Event::TitleChanged {
+                    *title_changed.borrow_mut() += 1;
+                }
+            })
+        });
+
+        // A title that sanitizes to empty is not an effective change: no
+        // TitleChanged, and title() keeps falling back.
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("   ".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 0);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.title(true), "Terminal");
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::Title("real".to_string()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 1);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.title(true), "real");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_shadowed_osc_titles_do_not_emit_title_changed(cx: &mut TestAppContext) {
+        fn subscribe_events(
+            terminal: &Entity<Terminal>,
+            cx: &mut TestAppContext,
+        ) -> (Rc<RefCell<usize>>, Rc<RefCell<usize>>, gpui::Subscription) {
+            let title_changed = Rc::new(RefCell::new(0));
+            let breadcrumbs_changed = Rc::new(RefCell::new(0));
+            let subscription = cx.update(|cx| {
+                let title_changed = title_changed.clone();
+                let breadcrumbs_changed = breadcrumbs_changed.clone();
+                cx.subscribe(terminal, move |_, event: &Event, _| match event {
+                    Event::TitleChanged => *title_changed.borrow_mut() += 1,
+                    Event::BreadcrumbsChanged => *breadcrumbs_changed.borrow_mut() += 1,
+                    _ => {}
+                })
+            });
+            (title_changed, breadcrumbs_changed, subscription)
+        }
+
+        // Title override shadows OSC titles.
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.title_override = Some("Override".to_string());
+        });
+        let (title_changed, breadcrumbs_changed, _subscription) = subscribe_events(&terminal, cx);
+        for frame in ["⠋", "⠙", "⠹"] {
+            terminal.update(cx, |terminal, cx| {
+                terminal.process_event(TerminalBackendEvent::Title(frame.to_string()), cx);
+            });
+            cx.run_until_parked();
+        }
+        terminal.update(cx, |terminal, cx| {
+            terminal.process_event(TerminalBackendEvent::ResetTitle, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*title_changed.borrow(), 0);
+        assert_eq!(*breadcrumbs_changed.borrow(), 4);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.title(true), "Override");
+            assert!(terminal.breadcrumb_text.is_empty());
+        });
+
+        // A task label shadows OSC titles too.
+        let terminal = display_only_terminal(cx);
+        let (_completion_tx, completion_rx) = async_channel::bounded(1);
+        terminal.update(cx, |terminal, _| {
+            terminal.task = Some(TaskState {
+                status: TaskStatus::Running,
+                completion_rx,
+                spawned_task: SpawnInTerminal {
+                    label: "Running Task".to_string(),
+                    full_label: "Running Task".to_string(),
+                    ..Default::default()
+                },
+            });
+        });
+        let (title_changed, breadcrumbs_changed, _subscription) = subscribe_events(&terminal, cx);
+        for frame in ["⠋", "⠙"] {
+            terminal.update(cx, |terminal, cx| {
+                terminal.process_event(TerminalBackendEvent::Title(frame.to_string()), cx);
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(*title_changed.borrow(), 0);
+        assert_eq!(*breadcrumbs_changed.borrow(), 2);
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.title(true), "Running Task");
+            assert_eq!(terminal.breadcrumb_text, "⠙");
+        });
     }
 }

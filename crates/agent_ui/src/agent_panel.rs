@@ -1081,7 +1081,7 @@ struct AgentTerminal {
 impl AgentTerminal {
     fn terminal_title_for_view(view: &TerminalView, cx: &App) -> SharedString {
         let terminal = view.terminal().read(cx);
-        if terminal.breadcrumb_text.is_empty() {
+        if terminal.breadcrumb_text().is_empty() {
             let title = terminal.title(true);
             if title == "Terminal" {
                 SharedString::from("")
@@ -1089,7 +1089,7 @@ impl AgentTerminal {
                 title.into()
             }
         } else {
-            terminal.breadcrumb_text.clone().into()
+            terminal.breadcrumb_text().to_owned().into()
         }
     }
 
@@ -10462,7 +10462,7 @@ mod tests {
         });
 
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "Shell Breadcrumb".to_string();
+            terminal.set_breadcrumb_text("Shell Breadcrumb");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10681,7 +10681,7 @@ mod tests {
         let terminal_entity =
             terminal_view.read_with(&cx, |terminal_view, _cx| terminal_view.terminal().clone());
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "Fresh Shell Title".to_string();
+            terminal.set_breadcrumb_text("Fresh Shell Title");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10850,7 +10850,7 @@ mod tests {
         let terminal_entity =
             terminal_view.read_with(&cx, |terminal_view, _cx| terminal_view.terminal().clone());
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "Shell Breadcrumb".to_string();
+            terminal.set_breadcrumb_text("Shell Breadcrumb");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10899,7 +10899,7 @@ mod tests {
             panel.stop_editing_terminal_title(terminal_id, false, window, cx);
         });
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "Updated Shell Breadcrumb".to_string();
+            terminal.set_breadcrumb_text("Updated Shell Breadcrumb");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10933,7 +10933,7 @@ mod tests {
             terminal_entity.read_with(&cx, |terminal_view, _cx| terminal_view.terminal().clone());
 
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "⠋ Thinking".to_string();
+            terminal.set_breadcrumb_text("⠋ Thinking");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10954,7 +10954,7 @@ mod tests {
         });
 
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "⠙ Thinking".to_string();
+            terminal.set_breadcrumb_text("⠙ Thinking");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -10971,7 +10971,7 @@ mod tests {
         });
 
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "Thinking".to_string();
+            terminal.set_breadcrumb_text("Thinking");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();
@@ -11012,7 +11012,7 @@ mod tests {
         let terminal_entity =
             terminal_view.read_with(&cx, |terminal_view, _cx| terminal_view.terminal().clone());
         terminal_entity.update(&mut cx, |terminal, cx| {
-            terminal.breadcrumb_text = "⠋ Thinking".to_string();
+            terminal.set_breadcrumb_text("⠋ Thinking");
             cx.emit(TerminalEvent::BreadcrumbsChanged);
         });
         cx.run_until_parked();

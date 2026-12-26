@@ -8902,7 +8902,7 @@ impl AcpThread {
                 if let Some(entity) = self.terminals.get(&terminal_id) {
                     entity.update(cx, |term, cx| {
                         term.inner().update(cx, |inner, cx| {
-                            inner.breadcrumb_text = title;
+                            inner.set_breadcrumb_text(&title);
                             cx.emit(::terminal::Event::BreadcrumbsChanged);
                         })
                     });
