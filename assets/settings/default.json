@@ -3104,4 +3104,19 @@
       "enabled": false,
     },
   },
+  // Side-panel search settings.
+  "search_panel": {
+    // Whether to show the search panel button in the status bar.
+    "button": true,
+    // Where to dock the search panel. Can be 'left' or 'right'.
+    "dock": "left",
+    // Use a compact layout for the search panel's header and controls.
+    "compact_layout": true,
+    // Use compact text styling and no soft-wrapping for search results.
+    "compact_results": true,
+    // Whether to show line numbers in search results.
+    "show_result_line_numbers": false,
+    // Collapse search results by default once a search completes.
+    "collapse_results_by_default": true,
+  },
 }

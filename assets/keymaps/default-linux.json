@@ -484,6 +484,57 @@
     },
   },
   {
+    "context": "SearchPanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "project_search::ToggleFocus",
+      "ctrl-shift-f": "search_panel::ToggleFocus",
+      "alt-find": "project_search::ToggleFilters",
+      "alt-ctrl-f": "project_search::ToggleFilters",
+      "ctrl-shift-enter": "project_search::ToggleAllSearchResults",
+      "ctrl-shift-h": "search::ToggleReplace",
+      "f3": "search::SelectNextMatch",
+      "shift-f3": "search::SelectPreviousMatch",
+      "alt-c": "search::ToggleCaseSensitive",
+      "alt-w": "search::ToggleWholeWord",
+      "alt-r": "search::ToggleRegex",
+      "alt-ctrl-g": "search::ToggleRegex",
+      "alt-ctrl-x": "search::ToggleRegex",
+    },
+  },
+  {
+    "context": "SearchPanel > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "project_search::ToggleFocus",
+    },
+  },
+  {
+    "context": "SearchPanel && in_results > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "search_panel::OpenSelectedMatch",
+    },
+  },
+  {
+    "context": "SearchPanel && in_search_editor > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "ctrl-enter": "editor::Newline",
+      "up": "search::PreviousHistoryQuery",
+      "down": "search::NextHistoryQuery",
+    },
+  },
+  {
+    "context": "SearchPanel && in_replace > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "search::ReplaceNext",
+      "ctrl-alt-enter": "search::ReplaceAll",
+    },
+  },
+  {
     "context": "Pane",
     "bindings": {
       "alt-1": ["pane::ActivateItem", 0],
@@ -708,6 +759,7 @@
       "ctrl-shift-p": "command_palette::Toggle",
       "ctrl-shift-m": "diagnostics::Deploy",
       "ctrl-shift-e": "project_panel::ToggleFocus",
+      "ctrl-k f": "search_panel::ToggleFocus",
       "ctrl-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "ctrl-shift-d": "debug_panel::ToggleFocus",

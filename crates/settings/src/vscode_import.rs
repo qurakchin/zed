@@ -197,6 +197,9 @@ impl VsCodeSettings {
             credentials_url: None,
             debugger: None,
             diagnostics: None,
+            // VS Code has no equivalent for choosing where dock panel buttons
+            // render (status bar vs. dock header).
+            dock: None,
             editor: self.editor_settings_content(),
             experimental: Default::default(),
             extension: ExtensionSettingsContent::default(),
@@ -231,6 +234,7 @@ impl VsCodeSettings {
             }),
             remote: RemoteSettingsContent::default(),
             repl: None,
+            search_panel: None,
             server_url: None,
             session: None,
             status_bar: self.status_bar_settings_content(),
@@ -240,6 +244,9 @@ impl VsCodeSettings {
             telemetry: self.telemetry_settings_content(),
             terminal: self.terminal_settings_content(),
             theme: Box::new(self.theme_settings_content()),
+            // VS Code has no equivalent for the titlebar dock/sidebar toggle
+            // buttons (`window.titleBarStyle` only controls the titlebar
+            // itself).
             title_bar: None,
             vim: None,
             vim_mode: None,
@@ -895,6 +902,12 @@ impl VsCodeSettings {
             auto_open: None,
             diagnostic_badges: None,
             git_status_indicator: None,
+            // VS Code always lists the editors that are open in the Explorer's
+            // "Open Editors" view, so importing turns the section on. There is
+            // no VS Code setting for its ordering: that view follows the order
+            // in which the editors were opened, which is `pane_order`.
+            open_editors: Some(true),
+            open_editors_sort_order: None,
         };
 
         if let (Some(false), Some(false)) = (
@@ -947,8 +960,18 @@ impl VsCodeSettings {
             }),
             default_height: None,
             default_width: None,
-            dock: None,
+            dock: self.read_enum("workbench.panel.defaultLocation", |s| match s {
+                "left" => Some(TerminalDockPosition::Left),
+                "bottom" => Some(TerminalDockPosition::Bottom),
+                "right" => Some(TerminalDockPosition::Right),
+                _ => None,
+            }),
             starts_open: None,
+            // VS Code has no equivalent for the terminal tab bar layout,
+            // side, or width.
+            tab_bar_layout: None,
+            tab_bar_side: None,
+            tab_bar_width: None,
             font_fallbacks,
             font_family,
             font_features: None,
@@ -1329,6 +1352,28 @@ mod tests {
             let mut unchanged = inherited.clone();
             unchanged.merge_from(&imported.project.all_languages);
             assert_eq!(unchanged.edit_predictions, inherited.edit_predictions);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_terminal_dock_location() -> Result<()> {
+        for (vscode_value, expected) in [
+            ("\"left\"", Some(TerminalDockPosition::Left)),
+            ("\"bottom\"", Some(TerminalDockPosition::Bottom)),
+            ("\"right\"", Some(TerminalDockPosition::Right)),
+            ("\"center\"", None),
+        ] {
+            let imported = VsCodeSettings::from_str(
+                &format!(r#"{{"workbench.panel.defaultLocation": {}}}"#, vscode_value),
+                VsCodeSettingsSource::VsCode,
+            )?
+            .settings_content();
+            assert_eq!(
+                imported.terminal.as_ref().and_then(|terminal| terminal.dock),
+                expected,
+                "unexpected terminal dock for {vscode_value}"
+            );
         }
         Ok(())
     }

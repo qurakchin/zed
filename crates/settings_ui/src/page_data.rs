@@ -3919,6 +3919,137 @@ fn search_and_files_page() -> SettingsPage {
         ]
     }
 
+    fn search_panel_section() -> [SettingsPageItem; 7] {
+        [
+            SettingsPageItem::SectionHeader("Search Panel"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Search Panel Button",
+                description: "Whether to show the search panel button in the status bar.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.button"),
+                    pick: |settings_content| {
+                        settings_content.search_panel.as_ref()?.button.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .button = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Search Panel Dock",
+                description: "Where to dock the search panel.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.dock"),
+                    pick: |settings_content| settings_content.search_panel.as_ref()?.dock.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.search_panel.get_or_insert_default().dock = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Compact Layout",
+                description: "Use a compact layout for the search panel's header and controls.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.compact_layout"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .compact_layout
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .compact_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Compact Results",
+                description: "Use compact text styling and no soft-wrapping for search results.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.compact_results"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .compact_results
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .compact_results = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Result Line Numbers",
+                description: "Whether to show line numbers in search results.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.show_result_line_numbers"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .show_result_line_numbers
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .show_result_line_numbers = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Collapse Results by Default",
+                description: "Collapse search results by default once a search completes.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("search_panel.collapse_results_by_default"),
+                    pick: |settings_content| {
+                        settings_content
+                            .search_panel
+                            .as_ref()?
+                            .collapse_results_by_default
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .search_panel
+                            .get_or_insert_default()
+                            .collapse_results_by_default = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn command_palette_section() -> [SettingsPageItem; 2] {
         [
             SettingsPageItem::SectionHeader("Command Palette"),
@@ -4163,6 +4294,7 @@ fn search_and_files_page() -> SettingsPage {
         title: "Search & Files",
         items: concat_sections![
             search_section(),
+            search_panel_section(),
             command_palette_section(),
             file_finder_section(),
             file_scan_section(),

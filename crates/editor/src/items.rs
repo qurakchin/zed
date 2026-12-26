@@ -1685,13 +1685,13 @@ impl Editor {
 
 // Replace-all commonly expands several hits against the same line.
 #[derive(Default)]
-struct SearchHitContext {
+pub(crate) struct SearchHitContext {
     row: Option<u32>,
     text: String,
 }
 
 impl SearchHitContext {
-    fn for_hit(
+    pub(crate) fn for_hit(
         &mut self,
         snapshot: &MultiBufferSnapshot,
         hit: &Range<Anchor>,

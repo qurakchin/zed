@@ -3423,6 +3423,11 @@ impl Editor {
         self.read_only = read_only;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn text_style_refinement(&self) -> Option<&TextStyleRefinement> {
+        self.text_style_refinement.as_ref()
+    }
+
     pub fn set_use_selection_highlight(&mut self, highlight: bool) {
         self.use_selection_highlight = highlight;
     }
