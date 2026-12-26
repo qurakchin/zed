@@ -1010,6 +1010,16 @@
     "diagnostic_badges": false,
     // Whether to show the git status indicator next to file names in the project panel.
     "git_status_indicator": false,
+    // Whether to show the "Open Editors" section above the project panel entries.
+    "open_editors": false,
+    // How to order the entries in the "Open Editors" section.
+    // This setting can take two values:
+    //
+    // 1. Keep the order of the tabs in the panes that own them:
+    //    "pane_order"
+    // 2. Sort by file name, falling back to the full path for same-named files:
+    //    "alphabetical"
+    "open_editors_sort_order": "pane_order",
     // Whether to enable drag-and-drop operations in the project panel.
     "drag_and_drop": true,
     // Whether to hide the root entry when only one folder is open in the window;

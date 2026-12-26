@@ -19,7 +19,10 @@ use menu::Cancel;
 use pretty_assertions::assert_eq;
 use project::{FakeFs, ProjectPath};
 use serde_json::json;
-use settings::{FolderIndicator, ProjectPanelAutoOpenSettings, SettingsStore, SplicingVec};
+use settings::{
+    FolderIndicator, ProjectPanelAutoOpenSettings, ProjectPanelOpenEditorSortOrder, SettingsStore,
+    SplicingVec,
+};
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
 use util::{path, paths::PathStyle, rel_path::rel_path};
@@ -13123,6 +13126,22 @@ fn init_test_with_editor(cx: &mut TestAppContext) {
     });
 }
 
+/// Turns the "Open Editors" section on. The section is off by default, so every
+/// test that exercises it has to opt in. Alphabetical ordering keeps the
+/// name-order assertions below stable.
+fn enable_open_editors(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let project_panel = settings.project_panel.get_or_insert_default();
+                project_panel.open_editors = Some(true);
+                project_panel.open_editors_sort_order =
+                    Some(ProjectPanelOpenEditorSortOrder::Alphabetical);
+            });
+        });
+    });
+}
+
 fn init_test_with_git_ui(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let app_state = AppState::test(cx);
@@ -14228,4 +14247,673 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
         point(viewport.left(), row_top),
         size(viewport.size.width, row_height),
     )
+}
+
+#[gpui::test]
+async fn test_open_editor_context_menu_excludes_pinned_and_preserves_preview(
+    cx: &mut TestAppContext,
+) {
+    init_test_with_editor(cx);
+    enable_open_editors(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/src"),
+        json!({ "pinned.rs": "a\n", "nested": { "preview.rs": "b\n" } }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/src").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .expect("window is open");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .next()
+            .expect("root worktree exists")
+            .read(cx)
+            .id()
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace
+            .open_path_preview(
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("pinned.rs").into(),
+                },
+                None,
+                true,
+                false,
+                true,
+                window,
+                cx,
+            )
+            .detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace
+            .open_path_preview(
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("nested/preview.rs").into(),
+                },
+                None,
+                true,
+                true,
+                true,
+                window,
+                cx,
+            )
+            .detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update(cx, |pane, _| {
+        pane.set_pinned_count(1);
+    });
+
+    let preview_entry = workspace
+        .read_with(cx, |workspace, cx| {
+            open_editors::collect_open_editors(
+                workspace,
+                ProjectPanelOpenEditorSortOrder::Alphabetical,
+                cx,
+            )
+        })
+        .into_iter()
+        .find(|entry| entry.sort_file_name == "preview.rs")
+        .expect("preview editor listed");
+
+    let expected_relative_path = project.read_with(cx, |project, cx| {
+        rel_path("nested/preview.rs")
+            .display(project.path_style(cx))
+            .into_owned()
+    });
+    let state = panel.read_with(cx, |panel, cx| {
+        let workspace_ref = workspace.read(cx);
+        let info = open_editors::open_editor_row_info(workspace_ref, cx, &preview_entry)
+            .expect("preview row info resolves");
+        panel.open_editor_context_menu_state(&preview_entry, &info, cx)
+    });
+    assert!(
+        !state.has_other_item,
+        "pinned tab must not count as a closable other item"
+    );
+    assert!(state.has_clean_item);
+    assert!(state.has_unpinned_item);
+    assert_eq!(
+        state.relative_path.as_deref(),
+        Some(expected_relative_path.as_str())
+    );
+    assert!(state.show_reveal_in_project_panel);
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deploy_open_editor_context_menu(
+            preview_entry.clone(),
+            point(px(10.), px(10.)),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(cx.debug_bounds("MENU_ITEM-Reveal In Project Panel").is_some());
+    let copy_relative_bounds = cx
+        .debug_bounds("MENU_ITEM-Copy Relative Path")
+        .expect("Copy Relative Path item exists");
+    cx.simulate_click(copy_relative_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text()),
+        Some(expected_relative_path)
+    );
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deploy_open_editor_context_menu(
+            preview_entry.clone(),
+            point(px(10.), px(10.)),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let close_others_bounds = cx
+        .debug_bounds("MENU_ITEM-Close Others")
+        .expect("Close Others item exists");
+    cx.simulate_click(close_others_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        pane.read_with(cx, |pane, _| pane.is_active_preview_item(preview_entry.item_id)),
+        "clicking disabled Close Others must not unpreview the preview tab"
+    );
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("nested/preview.rs")), cx)
+        })
+        .await
+        .expect("preview buffer opens");
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "changed ")], None, cx);
+    });
+    cx.run_until_parked();
+
+    let dirty_state = panel.read_with(cx, |panel, cx| {
+        let workspace_ref = workspace.read(cx);
+        let info = open_editors::open_editor_row_info(workspace_ref, cx, &preview_entry)
+            .expect("preview row info resolves");
+        panel.open_editor_context_menu_state(&preview_entry, &info, cx)
+    });
+    assert!(
+        !dirty_state.has_clean_item,
+        "pinned clean tab must not enable Close Clean when all unpinned tabs are dirty"
+    );
+}
+
+#[gpui::test]
+async fn test_open_editor_single_file_and_hidden_worktree_behaviors(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    enable_open_editors(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/src"), json!({ "middle.rs": "" }))
+        .await;
+    fs.insert_tree(
+        path!("/standalone"),
+        json!({ "zeta.rs": "", "alpha.rs": "" }),
+    )
+    .await;
+    fs.insert_tree(path!("/hidden"), json!({ "secret.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/src").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .expect("window is open");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    let root_worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .next()
+            .expect("root worktree exists")
+            .read(cx)
+            .id()
+    });
+    let (zeta_worktree, zeta_rel_path) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/standalone/zeta.rs"), true, cx)
+        })
+        .await
+        .expect("zeta single-file worktree created");
+    let (alpha_worktree, alpha_rel_path) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/standalone/alpha.rs"), true, cx)
+        })
+        .await
+        .expect("alpha single-file worktree created");
+    let (hidden_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/hidden"), false, cx)
+        })
+        .await
+        .expect("hidden worktree created");
+
+    let zeta_worktree_id = zeta_worktree.read_with(cx, |worktree, _| worktree.id());
+    let alpha_worktree_id = alpha_worktree.read_with(cx, |worktree, _| worktree.id());
+    let hidden_worktree_id = hidden_worktree.read_with(cx, |worktree, _| worktree.id());
+
+    for project_path in [
+        ProjectPath {
+            worktree_id: root_worktree_id,
+            path: rel_path("middle.rs").into(),
+        },
+        ProjectPath {
+            worktree_id: zeta_worktree_id,
+            path: zeta_rel_path,
+        },
+        ProjectPath {
+            worktree_id: alpha_worktree_id,
+            path: alpha_rel_path,
+        },
+        ProjectPath {
+            worktree_id: hidden_worktree_id,
+            path: rel_path("secret.rs").into(),
+        },
+    ] {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .open_path_preview(project_path, None, true, false, true, window, cx)
+                .detach_and_log_err(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let entries = panel.read_with(cx, |panel, _| {
+        let names: Vec<&str> = panel
+            .open_editors
+            .iter()
+            .map(|entry| entry.sort_file_name.as_str())
+            .collect();
+        assert_eq!(names, ["alpha.rs", "middle.rs", "secret.rs", "zeta.rs"]);
+        panel.open_editors.clone()
+    });
+
+    let zeta_entry = entries
+        .iter()
+        .find(|entry| entry.sort_file_name == "zeta.rs")
+        .expect("zeta entry listed");
+    let zeta_state = panel.read_with(cx, |panel, cx| {
+        let workspace_ref = workspace.read(cx);
+        let info = open_editors::open_editor_row_info(workspace_ref, cx, zeta_entry)
+            .expect("zeta row info resolves");
+        panel.open_editor_context_menu_state(zeta_entry, &info, cx)
+    });
+    assert_eq!(
+        zeta_state.relative_path, None,
+        "single-file worktree must not produce an empty relative path"
+    );
+    assert!(!zeta_state.show_reveal_in_project_panel);
+
+    let sentinel_clipboard = ClipboardItem::new_string("sentinel".to_string());
+    cx.write_to_clipboard(sentinel_clipboard.clone());
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deploy_open_editor_context_menu(
+            zeta_entry.clone(),
+            point(px(10.), px(10.)),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("MENU_ITEM-Reveal In Project Panel").is_none());
+    let copy_relative_bounds = cx
+        .debug_bounds("MENU_ITEM-Copy Relative Path")
+        .expect("Copy Relative Path item exists");
+    cx.simulate_click(copy_relative_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard(),
+        Some(sentinel_clipboard),
+        "disabled Copy Relative Path must not overwrite clipboard"
+    );
+
+    let (zeta_icon_path, zeta_icon) = workspace.read_with(cx, |workspace, cx| {
+        let info = open_editors::open_editor_row_info(workspace, cx, zeta_entry)
+            .expect("zeta row info resolves");
+        let icon_path = open_editors::open_editor_icon_path(
+            info.project_path.as_ref(),
+            info.title.as_ref(),
+            zeta_entry.sort_file_name.as_str(),
+        )
+        .map(Path::to_path_buf);
+        let icon = icon_path
+            .as_deref()
+            .and_then(|path| FileIcons::get_icon(path, cx));
+        (icon_path, icon)
+    });
+    assert_eq!(
+        zeta_icon_path.as_deref(),
+        Some(Path::new("zeta.rs")),
+        "single-file worktree should fall back to its title for icon lookup"
+    );
+    assert_eq!(
+        zeta_icon,
+        Some("icons/file_icons/rust.svg".into()),
+        "single-file worktree should resolve the rust file icon"
+    );
+
+    let secret_entry = entries
+        .iter()
+        .find(|entry| entry.sort_file_name == "secret.rs")
+        .expect("secret entry listed");
+    let secret_state = panel.read_with(cx, |panel, cx| {
+        let workspace_ref = workspace.read(cx);
+        let info = open_editors::open_editor_row_info(workspace_ref, cx, secret_entry)
+            .expect("secret row info resolves");
+        panel.open_editor_context_menu_state(secret_entry, &info, cx)
+    });
+    assert!(secret_state.relative_path.is_some());
+    assert!(
+        !secret_state.show_reveal_in_project_panel,
+        "hidden worktree item must not show Reveal In Project Panel"
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deploy_open_editor_context_menu(
+            secret_entry.clone(),
+            point(px(10.), px(10.)),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("MENU_ITEM-Reveal In Project Panel").is_none());
+}
+
+#[gpui::test]
+async fn test_open_editor_untitled_save_refreshes_and_noop_title_event_skips_notify(
+    cx: &mut TestAppContext,
+) {
+    init_test_with_editor(cx);
+    enable_open_editors(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/src"), json!({ "saved.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/src").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .expect("window is open");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .next()
+            .expect("root worktree exists")
+            .read(cx)
+            .id()
+    });
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    let test_item = pane.update_in(cx, |pane, window, cx| {
+        let item = cx.new(|cx| {
+            let mut item = TestItem::new(cx);
+            item.tab_descriptions = Some(vec!["untitled"]);
+            item
+        });
+        pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
+        item
+    });
+    cx.run_until_parked();
+
+    // The admission rule accepts `Singleton` items, so an `Untitled` editor with no
+    // project path is listed from the start, keyed by its tab title.
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.open_editors.len(), 1);
+        assert_eq!(panel.open_editors[0].item_id, test_item.entity_id());
+        assert_eq!(panel.open_editors[0].sort_file_name, "untitled");
+        assert_eq!(panel.open_editor_subscriptions.len(), 1);
+    });
+
+    let project_item = cx.cx.update(|cx| {
+        workspace::item::test::TestProjectItem::new_in_worktree(99, "saved.rs", worktree_id, cx)
+    });
+    test_item.update(cx, |item, _| {
+        item.project_items.push(project_item);
+        item.tab_descriptions = Some(vec!["saved.rs"]);
+    });
+    pane.update(cx, |_pane, cx| {
+        cx.emit(workspace::pane::Event::ChangeItemTitle);
+    });
+    cx.run_until_parked();
+
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.open_editors.len(), 1);
+        assert_eq!(panel.open_editors[0].item_id, test_item.entity_id());
+        assert_eq!(panel.open_editors[0].sort_file_name, "saved.rs");
+        assert_eq!(panel.open_editor_subscriptions.len(), 1);
+    });
+
+    let notify_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let notify_count_for_callback = notify_count.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.observe(&panel, move |_, _| {
+            notify_count_for_callback.set(notify_count_for_callback.get() + 1);
+        })
+    });
+    cx.run_until_parked();
+    let baseline = notify_count.get();
+
+    pane.update(cx, |_pane, cx| {
+        cx.emit(workspace::pane::Event::ChangeItemTitle);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        notify_count.get(),
+        baseline,
+        "ChangeItemTitle without open-editor entry or sort-key changes must not notify"
+    );
+}
+
+#[test]
+fn test_open_editor_icon_path_fallbacks() {
+    let worktree_id = WorktreeId::from_usize(0);
+    let nested = ProjectPath {
+        worktree_id,
+        path: rel_path("nested/alpha.rs").into(),
+    };
+    assert_eq!(
+        open_editors::open_editor_icon_path(Some(&nested), "alpha.rs", "other.rs"),
+        Some(Path::new("nested/alpha.rs"))
+    );
+
+    let empty = ProjectPath {
+        worktree_id,
+        path: RelPath::empty().into(),
+    };
+    assert_eq!(
+        open_editors::open_editor_icon_path(Some(&empty), "zeta.rs", "fallback.rs"),
+        Some(Path::new("zeta.rs"))
+    );
+    assert_eq!(
+        open_editors::open_editor_icon_path(Some(&empty), "", "fallback.rs"),
+        Some(Path::new("fallback.rs"))
+    );
+    assert_eq!(
+        open_editors::open_editor_icon_path(Some(&empty), ".", "fallback.rs"),
+        Some(Path::new("fallback.rs"))
+    );
+    assert_eq!(
+        open_editors::open_editor_icon_path(Some(&empty), "", ""),
+        None
+    );
+    assert_eq!(
+        open_editors::open_editor_icon_path(None, "zeta.rs", "zeta.rs"),
+        None
+    );
+}
+
+#[gpui::test]
+async fn test_open_editor_refreshes_on_user_saved_item(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    enable_open_editors(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/src"),
+        json!({ "saved.rs": "", "fallback.rs": "", "temp.rs": "" }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/src").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .expect("window is open");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .next()
+            .expect("root worktree exists")
+            .read(cx)
+            .id()
+    });
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    let saved_item = pane.update_in(cx, |pane, window, cx| {
+        let item = cx.new(|cx| {
+            let mut item = TestItem::new(cx);
+            item.tab_descriptions = Some(vec!["untitled"]);
+            item.is_dirty = true;
+            item
+        });
+        pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
+        item
+    });
+    cx.run_until_parked();
+
+    // The admission rule accepts `Singleton` items, so the unsaved editor is listed
+    // before it has a project path.
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.open_editors.len(), 1);
+        assert_eq!(panel.open_editors[0].item_id, saved_item.entity_id());
+        assert_eq!(panel.open_editors[0].sort_file_name, "untitled");
+        assert_eq!(panel.open_editor_subscriptions.len(), 1);
+    });
+
+    let saved_project_item = cx.cx.update(|cx| {
+        workspace::item::test::TestProjectItem::new_in_worktree(100, "saved.rs", worktree_id, cx)
+    });
+    saved_item.update(cx, |item, _| {
+        item.project_items.push(saved_project_item);
+        item.tab_descriptions = Some(vec!["saved.rs"]);
+        item.is_dirty = false;
+    });
+    pane.update(cx, |_pane, cx| {
+        cx.emit(workspace::pane::Event::UserSavedItem {
+            item: saved_item.downgrade_item(),
+            save_intent: SaveIntent::Save,
+        });
+    });
+    cx.run_until_parked();
+
+    let saved_entry = panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.open_editors.len(), 1);
+        assert_eq!(panel.open_editors[0].item_id, saved_item.entity_id());
+        assert_eq!(panel.open_editors[0].sort_file_name, "saved.rs");
+        assert_eq!(panel.open_editor_subscriptions.len(), 1);
+        panel.open_editors[0].clone()
+    });
+    let saved_info = workspace
+        .read_with(cx, |workspace, cx| {
+            open_editors::open_editor_row_info(workspace, cx, &saved_entry)
+        })
+        .expect("saved row info resolves");
+    assert_eq!(saved_info.title.as_ref(), "saved.rs");
+    assert!(!saved_info.is_dirty);
+
+    // Exercise the fallback path where `UserSavedItem`'s pane has already been dropped.
+    let second_pane = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.split_pane(pane.clone(), SplitDirection::Right, window, cx)
+    });
+    let dead_pane = second_pane.downgrade();
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace
+            .open_path_preview(
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("temp.rs").into(),
+                },
+                Some(second_pane.downgrade()),
+                true,
+                false,
+                true,
+                window,
+                cx,
+            )
+            .detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+    let temp_entry = workspace
+        .read_with(cx, |workspace, cx| {
+            open_editors::collect_open_editors(
+                workspace,
+                ProjectPanelOpenEditorSortOrder::Alphabetical,
+                cx,
+            )
+        })
+        .into_iter()
+        .find(|entry| entry.sort_file_name == "temp.rs")
+        .expect("temp editor listed in split pane");
+    workspace.update_in(cx, |_workspace, window, cx| {
+        open_editors::close_open_editor(&temp_entry, window, cx);
+    });
+    drop(second_pane);
+    cx.run_until_parked();
+    assert!(
+        dead_pane.upgrade().is_none(),
+        "removed split pane should be dropped before testing UserSavedItem fallback"
+    );
+
+    let fallback_item = pane.update_in(cx, |pane, window, cx| {
+        let item = cx.new(|cx| {
+            let mut item = TestItem::new(cx);
+            item.tab_descriptions = Some(vec!["untitled-2"]);
+            item.is_dirty = true;
+            item
+        });
+        pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
+        item
+    });
+    cx.run_until_parked();
+    let fallback_project_item = cx.cx.update(|cx| {
+        workspace::item::test::TestProjectItem::new_in_worktree(101, "fallback.rs", worktree_id, cx)
+    });
+    fallback_item.update(cx, |item, _| {
+        item.project_items.push(fallback_project_item);
+        item.tab_descriptions = Some(vec!["fallback.rs"]);
+        item.is_dirty = false;
+    });
+    workspace.update(cx, |_workspace, cx| {
+        cx.emit(workspace::Event::UserSavedItem {
+            pane: dead_pane,
+            item: fallback_item.downgrade_item(),
+            save_intent: SaveIntent::Save,
+        });
+    });
+    cx.run_until_parked();
+
+    let fallback_entry = panel.read_with(cx, |panel, _| {
+        let names: Vec<&str> = panel
+            .open_editors
+            .iter()
+            .map(|entry| entry.sort_file_name.as_str())
+            .collect();
+        assert_eq!(names, ["fallback.rs", "saved.rs"]);
+        assert_eq!(panel.open_editor_subscriptions.len(), 2);
+        panel.open_editors[0].clone()
+    });
+    let fallback_info = workspace
+        .read_with(cx, |workspace, cx| {
+            open_editors::open_editor_row_info(workspace, cx, &fallback_entry)
+        })
+        .expect("fallback row info resolves");
+    assert_eq!(fallback_info.title.as_ref(), "fallback.rs");
+    assert!(!fallback_info.is_dirty);
 }

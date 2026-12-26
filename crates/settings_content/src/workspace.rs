@@ -920,6 +920,37 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub git_status_indicator: Option<bool>,
+    /// Whether to show the "Open Editors" section in the project panel.
+    ///
+    /// Default: false
+    pub open_editors: Option<bool>,
+    /// How to order the entries in the "Open Editors" section.
+    ///
+    /// Default: pane_order
+    pub open_editors_sort_order: Option<ProjectPanelOpenEditorSortOrder>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPanelOpenEditorSortOrder {
+    /// Keep the order of the tabs in the panes that own them.
+    #[default]
+    PaneOrder,
+    /// Sort by file name, falling back to the full path for same-named files.
+    Alphabetical,
 }
 
 /// Controls the width of the git diff hunk indicators in the gutter.
